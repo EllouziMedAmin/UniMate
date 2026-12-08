@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Secrets & local config
+.env
+.env.*
+!.env.example
+credentials*.json
+token*.json
+
+# Local data, SQLite memory & downloaded models
+data/
+models/
+*.db
+*.sqlite
+*.sqlite3
+*.onnx
+*.gguf
+*.safetensors
+*.bin
+
+# Logs & OS / IDE files
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
