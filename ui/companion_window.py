@@ -1,29 +1,13 @@
-"""Frameless floating 2D desktop mascot + companion glass overlays.
-
-Architecture (clean separation so invisible areas NEVER block clicks in other apps):
-- ``MascotWindow``: compact transparent window holding ``MascotCanvas`` (draggable,
-  magnetic screen-edge snap, velocity tilt, Ctrl+Scroll resize, right-click menu).
-- ``_HoverDock``: tiny monochrome action pill fading in below/above the mascot on hover.
-- ``_SpeechBubble``: auto-flipping frosted glass bubble (captions, tool updates, or
-  interactive 1-click Approval Cards).
-- ``_CompanionDrawer``: Eloquent-style obsidian drawer with 3 tabs:
-    1. ``States``    - live preview every mascot state, theme, cap, size & Run Demo Flow
-    2. ``Agent``     - live multi-step tool-call trace
-    3. ``Approvals`` - human-in-the-loop approval cards (Calendar / Email / Moodle draft)
-"""
+"""Minimal frameless 2D desktop mascot + clean Chat & Settings overlays."""
 
 from __future__ import annotations
 
-import math
 import time
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QRectF, Qt, QTimer
 from PySide6.QtGui import (
-    QAction,
-    QActionGroup,
     QColor,
-    QCursor,
     QGuiApplication,
     QIcon,
     QLinearGradient,
@@ -35,15 +19,15 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QPushButton,
     QScrollArea,
     QSizeGrip,
-    QSizePolicy,
     QSlider,
     QStackedWidget,
     QSystemTrayIcon,
@@ -52,19 +36,43 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.audio import AUDIO_SOURCES, list_input_devices, list_loopback_devices, loopback_available
+from core.events import Event, EventType
+from core.lecture import format_mmss
+
 from .mascot_canvas import MascotCanvas
-from .states import MascotState, STATE_LABELS, THEMES, TOOL_BADGES
+from .qt_bridge import QtEventBridge
+from .states import MascotState, THEMES, TOOL_BADGES
+
+if TYPE_CHECKING:
+    from core.runtime import AgentRuntime
 
 APP_NAME = "UniMate"
 
 GLASS_STYLE = """
 QLabel { color: #f4f4f5; font: 9pt "Segoe UI"; background: transparent; }
-QLabel#title { color: #ffffff; font: 600 10pt "Segoe UI"; }
-QLabel#muted { color: #a1a1aa; font: 8.3pt "Segoe UI"; }
-QLabel#section { color: #71717a; font: 700 7.5pt "Segoe UI"; letter-spacing: 0.8px; }
+QToolTip {
+    color: #f4f4f5; background: #121318; border: 1px solid rgba(255,255,255,28);
+    padding: 4px 8px; border-radius: 6px; font: 8.1pt "Segoe UI";
+}
+QLabel#title { color: #ffffff; font: 600 9.6pt "Segoe UI"; }
+QLabel#muted { color: #8e8e98; font: 8.0pt "Segoe UI"; }
+QLabel#section { color: #71717a; font: 700 7.2pt "Segoe UI"; letter-spacing: 0.7px; }
 QLabel#badge {
     color: #e4e4e7; background: rgba(255,255,255,16); border-radius: 6px;
-    padding: 1px 6px; font: 600 7.5pt "Segoe UI";
+    padding: 1px 6px; font: 600 7.1pt "Segoe UI";
+}
+QLabel#badgeWarn {
+    color: #fde68a; background: rgba(245,158,11,42); border-radius: 6px;
+    padding: 1px 6px; font: 600 7.1pt "Segoe UI";
+}
+QLabel#badgeRev {
+    color: #bae6fd; background: rgba(56,189,248,34); border-radius: 6px;
+    padding: 1px 6px; font: 600 7.1pt "Segoe UI";
+}
+QLabel#badgeErr {
+    color: #fecaca; background: rgba(239,68,68,52); border-radius: 6px;
+    padding: 1px 6px; font: 600 7.1pt "Segoe UI";
 }
 QToolButton {
     color: #e4e4e7; background: rgba(255,255,255,12); border: none; border-radius: 12px;
@@ -73,34 +81,99 @@ QToolButton {
 }
 QToolButton:hover { background: rgba(255,255,255,28); color: #ffffff; }
 QToolButton[active="true"] { background: #f4f4f5; color: #09090b; }
+QToolButton[recording="true"] { background: #ef4444; color: #ffffff; }
 QPushButton {
     color: #e4e4e7; background: rgba(255,255,255,11);
     border: 1px solid rgba(255,255,255,18); border-radius: 8px;
-    padding: 5px 10px; font: 8.5pt "Segoe UI";
+    padding: 5px 10px; font: 8.2pt "Segoe UI";
 }
 QPushButton:hover { background: rgba(255,255,255,22); color: #ffffff; }
+QPushButton:disabled { color: #71717a; background: rgba(255,255,255,6); border-color: rgba(255,255,255,10); }
 QPushButton:checked {
     background: #f4f4f5; color: #09090b; border: 1px solid #ffffff; font-weight: 600;
 }
 QPushButton#primary {
-    background: #f4f4f5; color: #09090b; border: none; font: 600 8.5pt "Segoe UI";
+    background: #f4f4f5; color: #09090b; border: none; font: 600 8.2pt "Segoe UI";
     padding: 6px 12px; border-radius: 8px;
 }
 QPushButton#primary:hover { background: #ffffff; }
+QPushButton#voiceBtn {
+    color: #e4e4e7; background: rgba(255,255,255,12);
+    border: 1px solid rgba(255,255,255,20); border-radius: 8px;
+    padding: 5px 0; font: 9pt "Segoe UI Symbol";
+    min-width: 30px; max-width: 30px;
+}
+QPushButton#voiceBtn:hover { background: rgba(255,255,255,24); color: #ffffff; }
+QPushButton#voiceBtn[active="true"] { background: #ef4444; color: #ffffff; border-color: #f87171; }
+QPushButton#smallBtn {
+    color: #d4d4d8; background: rgba(255,255,255,9);
+    border: 1px solid rgba(255,255,255,16); border-radius: 7px;
+    padding: 3px 8px; font: 7.7pt "Segoe UI";
+}
+QPushButton#smallBtn:hover { background: rgba(255,255,255,20); color: #ffffff; }
+QPushButton#smallBtn:disabled { color: #63636e; background: rgba(255,255,255,5); border-color: rgba(255,255,255,10); }
+QPushButton#recStop {
+    color: #fecaca; background: rgba(239,68,68,46);
+    border: 1px solid rgba(248,113,113,90); border-radius: 6px;
+    padding: 2px 8px; font: 600 7.4pt "Segoe UI";
+}
+QPushButton#recStop:hover { background: rgba(239,68,68,85); color: #ffffff; }
 QPushButton#tabBtn {
     color: #a1a1aa; background: transparent; border: none; border-radius: 7px;
-    padding: 4px 10px; font: 600 8.3pt "Segoe UI";
+    padding: 4px 8px; font: 600 8.0pt "Segoe UI";
 }
 QPushButton#tabBtn:hover { color: #f4f4f5; }
-QPushButton#tabBtn:checked { background: rgba(255,255,255,20); color: #ffffff; border: none; }
+QPushButton#tabBtn:checked { background: rgba(255,255,255,20); color: #ffffff; }
+QLineEdit {
+    color: #ffffff; background: rgba(255,255,255,10);
+    border: 1px solid rgba(255,255,255,20); border-radius: 9px;
+    padding: 6px 10px; font: 8.5pt "Segoe UI";
+    selection-background-color: rgba(255,255,255,48);
+}
+QLineEdit:focus { border: 1px solid rgba(255,255,255,65); background: rgba(255,255,255,14); }
+QComboBox {
+    color: #f4f4f5; background: rgba(255,255,255,10);
+    border: 1px solid rgba(255,255,255,20); border-radius: 8px;
+    padding: 4px 10px; font: 8.1pt "Segoe UI";
+}
+QComboBox:hover { border-color: rgba(255,255,255,44); }
+QComboBox:disabled { color: #63636e; background: rgba(255,255,255,5); border-color: rgba(255,255,255,10); }
+QComboBox::drop-down { border: none; width: 20px; }
+QComboBox QAbstractItemView {
+    background: #14161c; color: #f4f4f5; border: 1px solid rgba(255,255,255,28);
+    selection-background-color: rgba(255,255,255,22); selection-color: #ffffff;
+    outline: 0; padding: 3px;
+}
 QFrame#tabBar {
     background: rgba(255,255,255,8); border: 1px solid rgba(255,255,255,14); border-radius: 9px;
 }
-QFrame#card {
-    background: rgba(255,255,255,7); border: 1px solid rgba(255,255,255,15); border-radius: 10px;
+QFrame#recBar {
+    background: rgba(239,68,68,24); border: 1px solid rgba(248,113,113,66); border-radius: 9px;
 }
-QCheckBox { color: #d4d4d8; font: 8.5pt "Segoe UI"; spacing: 6px; background: transparent; }
+QFrame#approvalBar {
+    background: rgba(245,158,11,18); border: 1px solid rgba(245,158,11,72); border-radius: 10px;
+}
+QFrame#card {
+    background: rgba(255,255,255,7); border: 1px solid rgba(255,255,255,14); border-radius: 10px;
+}
+QFrame#userMsg {
+    background: rgba(255,255,255,16); border: 1px solid rgba(255,255,255,22); border-radius: 10px;
+}
+QFrame#botMsg {
+    background: rgba(255,255,255,7); border: 1px solid rgba(255,255,255,13); border-radius: 10px;
+}
+QCheckBox { color: #d4d4d8; font: 8.1pt "Segoe UI"; spacing: 6px; background: transparent; }
+QCheckBox::indicator {
+    width: 13px; height: 13px; border-radius: 4px;
+    border: 1px solid rgba(255,255,255,58); background: rgba(255,255,255,10);
+}
+QCheckBox::indicator:hover { border-color: rgba(255,255,255,110); }
+QCheckBox::indicator:checked { background: #f4f4f5; border-color: #ffffff; }
 QScrollArea { background: transparent; border: none; }
+QScrollArea > QWidget > QWidget { background: transparent; }
+QScrollBar:vertical { background: transparent; width: 5px; margin: 2px 0; }
+QScrollBar::handle:vertical { background: rgba(255,255,255,34); border-radius: 2px; min-height: 20px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
 QSlider::groove:horizontal { height: 4px; background: rgba(255,255,255,24); border-radius: 2px; }
 QSlider::sub-page:horizontal { background: #f4f4f5; border-radius: 2px; }
 QSlider::handle:horizontal {
@@ -108,12 +181,16 @@ QSlider::handle:horizontal {
 }
 QMenu {
     background: #121318; color: #f4f4f5; border: 1px solid rgba(255,255,255,24);
-    border-radius: 10px; padding: 5px; font: 9pt "Segoe UI";
+    border-radius: 10px; padding: 5px; font: 8.8pt "Segoe UI";
 }
 QMenu::item { padding: 5px 14px; border-radius: 6px; }
 QMenu::item:selected { background: rgba(255,255,255,18); }
 QMenu::separator { height: 1px; background: rgba(255,255,255,14); margin: 4px 8px; }
 """
+
+
+def _esc_btn(text: str) -> str:
+    return (text or "").replace("&", "&&")
 
 
 def _paint_obsidian_panel(widget: QWidget, radius: float = 14.0, pad: int = 8):
@@ -128,7 +205,7 @@ def _paint_obsidian_panel(widget: QWidget, radius: float = 14.0, pad: int = 8):
         p.drawRoundedRect(sr, r, r)
     path = QPainterPath()
     path.addRoundedRect(card, radius, radius)
-    p.fillPath(path, QColor(11, 12, 16, 245))
+    p.fillPath(path, QColor(11, 12, 16, 246))
     sheen = QLinearGradient(card.left(), card.top(), card.left(), card.top() + min(28.0, card.height() * 0.35))
     sheen.setColorAt(0.0, QColor(255, 255, 255, 13))
     sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
@@ -147,7 +224,7 @@ def make_tray_icon() -> QIcon:
 
 
 class _HoverDock(QWidget):
-    """Floating quick-action pill shown under/above the mascot when hovered."""
+    """Compact 4-button action pill appearing beside the mascot on hover."""
 
     def __init__(self, on_enter: Callable, on_leave: Callable, actions: dict[str, Callable]):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
@@ -158,30 +235,31 @@ class _HoverDock(QWidget):
         self._on_leave = on_leave
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(13, 8, 13, 10)
+        lay.setContentsMargins(12, 8, 12, 10)
         lay.setSpacing(5)
 
-        self.btn_listen = QToolButton(text="●", toolTip="Toggle Listening (Demo)")
-        self.btn_listen.clicked.connect(actions["listen"])
-        self.btn_demo = QToolButton(text="▶", toolTip="Play Lecture → Moodle → Calendar Demo")
-        self.btn_demo.clicked.connect(actions["demo"])
-        self.btn_snip = QToolButton(text="✂", toolTip="Preview Exercise Snip state")
-        self.btn_snip.clicked.connect(actions["snip"])
-        self.btn_drawer = QToolButton(text="▤", toolTip="Open UniMate Studio")
+        self.btn_voice = QToolButton(text="◉", toolTip="Talk (Ctrl+Alt+U)")
+        self.btn_voice.clicked.connect(actions["voice"])
+        self.btn_notes = QToolButton(text="●", toolTip="Lecture notes (Ctrl+Alt+L)")
+        self.btn_notes.clicked.connect(actions["notes"])
+        self.btn_drawer = QToolButton(text="▤", toolTip="Chat")
         self.btn_drawer.clicked.connect(actions["drawer"])
-        self.btn_sleep = QToolButton(text="☾", toolTip="Toggle Sleep / Quiet mode")
+        self.btn_sleep = QToolButton(text="☾", toolTip="Sleep")
         self.btn_sleep.clicked.connect(actions["sleep"])
 
-        for b in (self.btn_listen, self.btn_demo, self.btn_snip, self.btn_drawer, self.btn_sleep):
+        for b in (self.btn_voice, self.btn_notes, self.btn_drawer, self.btn_sleep):
             b.setCursor(Qt.PointingHandCursor)
             lay.addWidget(b)
         self.adjustSize()
 
-    def set_active_flags(self, listening: bool, sleeping: bool, drawer_open: bool):
-        for btn, flag in ((self.btn_listen, listening), (self.btn_sleep, sleeping), (self.btn_drawer, drawer_open)):
-            btn.setProperty("active", "true" if flag else "false")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+    def set_active_flags(self, voice: bool, recording: bool, sleeping: bool, drawer_open: bool):
+        self.btn_voice.setProperty("recording", "true" if voice else "false")
+        self.btn_notes.setProperty("recording", "true" if recording else "false")
+        self.btn_sleep.setProperty("active", "true" if sleeping else "false")
+        self.btn_drawer.setProperty("active", "true" if drawer_open else "false")
+        for b in (self.btn_voice, self.btn_notes, self.btn_sleep, self.btn_drawer):
+            b.style().unpolish(b)
+            b.style().polish(b)
 
     def paintEvent(self, _):
         _paint_obsidian_panel(self, radius=16.0, pad=6)
@@ -196,9 +274,13 @@ class _HoverDock(QWidget):
 
 
 class _SpeechBubble(QWidget):
-    """Auto-flipping floating speech bubble & optional 1-click Approval Card."""
+    """Auto-flipping floating speech bubble, confirmation card, or class reminder."""
 
-    def __init__(self, on_approve: Callable[[str], None], on_dismiss: Callable[[str], None]):
+    def __init__(
+        self,
+        on_approve: Callable[[str, str, dict[str, Any]], None],
+        on_dismiss: Callable[[str, str, dict[str, Any]], None],
+    ):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
@@ -206,20 +288,22 @@ class _SpeechBubble(QWidget):
         self._on_approve = on_approve
         self._on_dismiss = on_dismiss
         self._action_id = ""
+        self._action_kind = "approval"
+        self._action_meta: dict[str, Any] = {}
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 13, 18, 15)
+        lay.setContentsMargins(17, 12, 17, 14)
         lay.setSpacing(6)
 
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
-        self.lbl_tag = QLabel("LIVE", objectName="badge")
+        self.lbl_tag = QLabel("", objectName="badge")
         self.lbl_title = QLabel("", objectName="title")
         self.lbl_title.setWordWrap(True)
-        btn_x = QToolButton(text="✕", toolTip="Dismiss")
+        btn_x = QToolButton(text="✕", toolTip="Close")
         btn_x.setFixedSize(18, 18)
         btn_x.setStyleSheet("min-width:18px;max-width:18px;min-height:18px;max-height:18px;background:transparent;color:#71717a;font-size:8pt;")
-        btn_x.clicked.connect(self._dismiss_clicked)
+        btn_x.clicked.connect(self.hide)
         hdr.addWidget(self.lbl_tag, 0, Qt.AlignVCenter)
         hdr.addWidget(self.lbl_title, 1, Qt.AlignVCenter)
         hdr.addWidget(btn_x, 0, Qt.AlignTop)
@@ -227,7 +311,7 @@ class _SpeechBubble(QWidget):
 
         self.lbl_body = QLabel("")
         self.lbl_body.setWordWrap(True)
-        self.lbl_body.setMaximumWidth(250)
+        self.lbl_body.setMaximumWidth(252)
         lay.addWidget(self.lbl_body)
 
         self.btn_row = QWidget()
@@ -237,7 +321,7 @@ class _SpeechBubble(QWidget):
         self.btn_ok = QPushButton("Approve", objectName="primary")
         self.btn_ok.setCursor(Qt.PointingHandCursor)
         self.btn_ok.clicked.connect(self._approve_clicked)
-        self.btn_no = QPushButton("Later")
+        self.btn_no = QPushButton("Reject")
         self.btn_no.setCursor(Qt.PointingHandCursor)
         self.btn_no.clicked.connect(self._dismiss_clicked)
         br.addWidget(self.btn_ok)
@@ -248,19 +332,38 @@ class _SpeechBubble(QWidget):
 
         self._auto_hide = QTimer(self, singleShot=True, timeout=self.hide)
 
-    def show_message(self, tag: str, title: str, body: str, *, auto_hide_ms: int = 4500,
-                     action_id: str = "", approve_label: str = "Approve"):
+    def show_message(
+        self,
+        tag: str,
+        title: str,
+        body: str,
+        *,
+        auto_hide_ms: int = 4000,
+        action_id: str = "",
+        action_kind: str = "approval",
+        action_meta: Optional[dict[str, Any]] = None,
+        approve_label: str = "Approve",
+        reject_label: str = "Reject",
+        tag_tone: str = "",
+    ):
         self._auto_hide.stop()
         self._action_id = action_id
+        self._action_kind = action_kind
+        self._action_meta = dict(action_meta or {})
         self.lbl_tag.setText(tag)
+        tone = tag_tone or ("badgeRev" if (action_id and action_kind == "lecture_prompt") else ("badgeWarn" if action_id else "badge"))
+        self.lbl_tag.setObjectName(tone)
+        self.lbl_tag.style().unpolish(self.lbl_tag)
+        self.lbl_tag.style().polish(self.lbl_tag)
         self.lbl_tag.setVisible(bool(tag))
         self.lbl_title.setText(title)
         self.lbl_title.setVisible(bool(title))
         self.lbl_body.setText(body)
         self.lbl_body.setVisible(bool(body))
-        self.btn_ok.setText(approve_label)
+        self.btn_ok.setText(_esc_btn(approve_label or "Approve"))
+        self.btn_no.setText(_esc_btn(reject_label or "Reject"))
         self.btn_row.setVisible(bool(action_id))
-        self.setFixedWidth(286 if (action_id or len(body) > 55) else 232)
+        self.setFixedWidth(290 if (action_id or len(body) > 52) else 228)
         self.adjustSize()
         self.show()
         self.raise_()
@@ -268,56 +371,62 @@ class _SpeechBubble(QWidget):
             self._auto_hide.start(auto_hide_ms)
 
     def _approve_clicked(self):
-        aid = self._action_id
+        aid, kind, meta = self._action_id, self._action_kind, dict(self._action_meta)
+        self._action_id = ""
         self.hide()
         if aid:
-            self._on_approve(aid)
+            self._on_approve(kind, aid, meta)
 
     def _dismiss_clicked(self):
-        aid = self._action_id
+        aid, kind, meta = self._action_id, self._action_kind, dict(self._action_meta)
+        self._action_id = ""
         self.hide()
         if aid:
-            self._on_dismiss(aid)
+            self._on_dismiss(kind, aid, meta)
 
     def paintEvent(self, _):
         _paint_obsidian_panel(self, radius=14.0, pad=8)
 
 
 class _CompanionDrawer(QWidget):
-    """Expandable minimalist obsidian studio panel for previewing states, trace & approvals."""
+    """Minimal obsidian panel with just Chat and Settings."""
 
     def __init__(self, controller: "MascotWindow"):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setStyleSheet(GLASS_STYLE)
         self.ctrl = controller
-        self.resize(366, 420)
-        self.setMinimumSize(320, 340)
+        self._is_running = False
+        self._has_messages = False
+        self._undo_buttons: dict[str, QPushButton] = {}
+        self._rec_started_mono: float = 0.0
+        self._rec_course: str = ""
+        self._syncing_audio_ui = False
+
+        self.resize(376, 468)
+        self.setMinimumSize(324, 360)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 14, 18, 16)
-        root.setSpacing(10)
+        root.setContentsMargins(18, 14, 18, 12)
+        root.setSpacing(8)
 
-        # Header
+        # Clean header (title + close only)
         top = QHBoxLayout()
         top.setSpacing(6)
-        title = QLabel(f"{APP_NAME}  ·  Mascot Draft", objectName="title")
-        badge = QLabel("2D RIG", objectName="badge")
-        btn_close = QToolButton(text="✕", toolTip="Close panel")
-        btn_close.clicked.connect(self.hide)
-        top.addWidget(title)
-        top.addWidget(badge)
+        top.addWidget(QLabel(APP_NAME, objectName="title"))
         top.addStretch(1)
+        btn_close = QToolButton(text="✕", toolTip="Close")
+        btn_close.clicked.connect(self.hide)
         top.addWidget(btn_close)
         root.addLayout(top)
 
-        # Segmented tabs
+        # 2-tab switcher: Chat | Settings
         tab_frame = QFrame(objectName="tabBar")
         tl = QHBoxLayout(tab_frame)
         tl.setContentsMargins(3, 3, 3, 3)
         tl.setSpacing(3)
         self.tabs: dict[str, QPushButton] = {}
-        for key, label in (("states", "States & Look"), ("trace", "Agent Trace"), ("approvals", "Approvals")):
+        for key, label in (("chat", "Chat"), ("settings", "Settings")):
             b = QPushButton(label, objectName="tabBtn")
             b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
@@ -326,63 +435,324 @@ class _CompanionDrawer(QWidget):
             self.tabs[key] = b
         root.addWidget(tab_frame)
 
+        # Compact live recording strip (visible only while recording a lecture)
+        self.rec_bar = QFrame(objectName="recBar")
+        rl = QHBoxLayout(self.rec_bar)
+        rl.setContentsMargins(9, 5, 8, 5)
+        rl.setSpacing(6)
+        rl.addWidget(QLabel("● REC", objectName="badgeErr"))
+        self.lbl_rec_info = QLabel("00:00")
+        self.lbl_rec_info.setStyleSheet("font-size: 8.0pt; color: #f4f4f5;")
+        btn_bm = QPushButton("Mark", objectName="smallBtn")
+        btn_bm.setToolTip("Bookmark moment (Ctrl+Alt+B)")
+        btn_bm.setCursor(Qt.PointingHandCursor)
+        btn_bm.clicked.connect(self.ctrl.bookmark_lecture)
+        btn_stop = QPushButton("Stop", objectName="recStop")
+        btn_stop.setToolTip("Stop notes (Ctrl+Alt+L)")
+        btn_stop.setCursor(Qt.PointingHandCursor)
+        btn_stop.clicked.connect(self.ctrl.stop_lecture)
+        rl.addWidget(self.lbl_rec_info, 1)
+        rl.addWidget(btn_bm)
+        rl.addWidget(btn_stop)
+        self.rec_bar.hide()
+        root.addWidget(self.rec_bar)
+
+        self._rec_timer = QTimer(self, interval=1000, timeout=self._update_rec_label)
+
         self.stack = QStackedWidget()
-        self.stack.addWidget(self._build_states_page())
-        self.stack.addWidget(self._build_trace_page())
-        self.stack.addWidget(self._build_approvals_page())
+        self.stack.addWidget(self._build_chat_page())
+        self.stack.addWidget(self._build_settings_page())
         root.addWidget(self.stack, 1)
 
-        # Bottom grip bar
-        foot = QHBoxLayout()
-        foot.addWidget(QLabel("Tip: Drag mascot · Ctrl+Scroll to resize · Right-click menu", objectName="muted"), 1)
-        foot.addWidget(QSizeGrip(self), 0, Qt.AlignBottom | Qt.AlignRight)
-        root.addLayout(foot)
+        # Tiny resize grip row
+        grip_row = QHBoxLayout()
+        grip_row.setContentsMargins(0, 0, 0, 0)
+        grip_row.addStretch(1)
+        grip_row.addWidget(QSizeGrip(self), 0, Qt.AlignBottom | Qt.AlignRight)
+        root.addLayout(grip_row)
 
-        self.select_tab("states")
+        self.select_tab("chat")
 
-    def _build_states_page(self) -> QWidget:
+    # -- Live recording strip ------------------------------------------------
+    def show_recording_bar(self, course_code: str):
+        self._rec_started_mono = time.monotonic()
+        self._rec_course = (course_code or "").strip()
+        self._update_rec_label()
+        self.rec_bar.show()
+        self._rec_timer.start()
+
+    def hide_recording_bar(self):
+        self._rec_timer.stop()
+        self.rec_bar.hide()
+
+    def _update_rec_label(self):
+        el = format_mmss(time.monotonic() - self._rec_started_mono)
+        prefix = f"{self._rec_course} · " if self._rec_course and self._rec_course != "GEN" else ""
+        self.lbl_rec_info.setText(f"{prefix}{el}")
+
+    # -- Chat page -----------------------------------------------------------
+    def _build_chat_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 2, 0, 0)
-        lay.setSpacing(9)
+        lay.setSpacing(6)
 
-        btn_flow = QPushButton("▶  Run Simulated Agent Flow (Lecture → Moodle → Calendar)", objectName="primary")
-        btn_flow.setCursor(Qt.PointingHandCursor)
-        btn_flow.clicked.connect(self.ctrl.run_demo_flow)
-        lay.addWidget(btn_flow)
+        self.chat_scroll = QScrollArea()
+        self.chat_scroll.setWidgetResizable(True)
+        inner = QWidget()
+        self.chat_layout = QVBoxLayout(inner)
+        self.chat_layout.setContentsMargins(0, 2, 3, 2)
+        self.chat_layout.setSpacing(6)
+        self.chat_layout.addStretch(1)
+        self.chat_scroll.setWidget(inner)
+        lay.addWidget(self.chat_scroll, 1)
 
-        lay.addWidget(QLabel("MASCOT STATES", objectName="section"))
-        grid = QGridLayout()
-        grid.setSpacing(5)
-        self.state_btns: dict[MascotState, QPushButton] = {}
-        order = [
-            MascotState.IDLE, MascotState.LISTENING, MascotState.THINKING, MascotState.WORKING,
-            MascotState.NEEDS_APPROVAL, MascotState.HAPPY, MascotState.ERROR, MascotState.SLEEPING,
-        ]
-        for idx, st in enumerate(order):
-            b = QPushButton(STATE_LABELS[st])
-            b.setCheckable(True)
-            b.setCursor(Qt.PointingHandCursor)
-            b.clicked.connect(lambda _c=False, s=st: self.ctrl.preview_state(s))
-            grid.addWidget(b, idx // 4, idx % 4)
-            self.state_btns[st] = b
-        lay.addLayout(grid)
+        # Inline pending approval card (hidden when queue is empty)
+        self.approval_bar = QFrame(objectName="approvalBar")
+        al = QVBoxLayout(self.approval_bar)
+        al.setContentsMargins(10, 8, 10, 8)
+        al.setSpacing(4)
+        self.lbl_apr_title = QLabel("", objectName="title")
+        self.lbl_apr_title.setWordWrap(True)
+        self.lbl_apr_body = QLabel("", objectName="muted")
+        self.lbl_apr_body.setWordWrap(True)
+        ab_row = QHBoxLayout()
+        ab_row.setSpacing(6)
+        self.btn_apr_ok = QPushButton("Approve", objectName="primary")
+        self.btn_apr_ok.setCursor(Qt.PointingHandCursor)
+        self.btn_apr_no = QPushButton("Reject", objectName="smallBtn")
+        self.btn_apr_no.setCursor(Qt.PointingHandCursor)
+        ab_row.addWidget(self.btn_apr_ok)
+        ab_row.addWidget(self.btn_apr_no)
+        ab_row.addStretch(1)
+        al.addWidget(self.lbl_apr_title)
+        al.addWidget(self.lbl_apr_body)
+        al.addLayout(ab_row)
+        self.approval_bar.hide()
+        self._current_approval_id = ""
+        self.btn_apr_ok.clicked.connect(lambda: self.ctrl.approve_action(self._current_approval_id))
+        self.btn_apr_no.clicked.connect(lambda: self.ctrl.dismiss_action(self._current_approval_id))
+        lay.addWidget(self.approval_bar)
 
-        lay.addWidget(QLabel("ACTIVE TOOL BADGE (IN WORKING STATE)", objectName="section"))
-        trow = QHBoxLayout()
-        trow.setSpacing(4)
-        self.tool_btns: dict[str, QPushButton] = {}
-        for key in ("moodle", "calendar", "email", "notes", "snip"):
-            _, label, _ = TOOL_BADGES[key]
-            b = QPushButton(label)
-            b.setCheckable(True)
-            b.setCursor(Qt.PointingHandCursor)
-            b.setStyleSheet("padding: 4px 6px; font-size: 8pt;")
-            b.clicked.connect(lambda _c=False, k=key: self.ctrl.preview_tool(k))
-            trow.addWidget(b)
-            self.tool_btns[key] = b
-        lay.addLayout(trow)
+        # Subtle single-line status while working (hidden when idle)
+        self.lbl_activity = QLabel("", objectName="muted")
+        self.lbl_activity.hide()
+        lay.addWidget(self.lbl_activity)
 
+        # Composer row
+        in_row = QHBoxLayout()
+        in_row.setSpacing(5)
+        self.input_box = QLineEdit()
+        self.input_box.setPlaceholderText("Ask anything...")
+        self.input_box.returnPressed.connect(self._submit_input)
+        self.btn_voice = QPushButton("◉", objectName="voiceBtn")
+        self.btn_voice.setToolTip("Talk (Ctrl+Alt+U)")
+        self.btn_voice.setCursor(Qt.PointingHandCursor)
+        self.btn_voice.clicked.connect(self.ctrl.toggle_voice_ask)
+        self.btn_send = QPushButton("Send", objectName="primary")
+        self.btn_send.setCursor(Qt.PointingHandCursor)
+        self.btn_send.clicked.connect(self._on_send_or_stop)
+        in_row.addWidget(self.input_box, 1)
+        in_row.addWidget(self.btn_voice)
+        in_row.addWidget(self.btn_send)
+        lay.addLayout(in_row)
+        return page
+
+    def set_voice_active(self, active: bool):
+        self.btn_voice.setProperty("active", "true" if active else "false")
+        self.btn_voice.style().unpolish(self.btn_voice)
+        self.btn_voice.style().polish(self.btn_voice)
+
+    def set_activity(self, text: str = ""):
+        clean = (text or "").strip()
+        self.lbl_activity.setText(clean)
+        self.lbl_activity.setVisible(bool(clean))
+
+    def set_running(self, running: bool, status_text: str = ""):
+        self._is_running = running
+        self.btn_send.setText("Stop" if running else "Send")
+        self.input_box.setEnabled(not running)
+        self.set_activity(status_text if running else "")
+
+    def _clear_chat_widgets(self):
+        self._undo_buttons.clear()
+        while self.chat_layout.count() > 1:
+            it = self.chat_layout.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+
+    def _show_empty_hint(self):
+        self._has_messages = False
+        self._clear_chat_widgets()
+        hint = QLabel("Press Ctrl+Alt+U and speak,\nor type below.", objectName="muted")
+        hint.setAlignment(Qt.AlignCenter)
+        hint.setContentsMargins(12, 48, 12, 12)
+        self.chat_layout.insertWidget(0, hint)
+
+    def add_chat_message(self, role: str, text: str, undo_audits: Optional[list[str]] = None):
+        if not self._has_messages:
+            self._clear_chat_widgets()
+            self._has_messages = True
+
+        is_user = role == "user"
+        card = QFrame(objectName="userMsg" if is_user else "botMsg")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(10, 7, 10, 7)
+        cl.setSpacing(4)
+
+        body = QLabel(text)
+        body.setWordWrap(True)
+        body.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        cl.addWidget(body)
+
+        audits = [a for a in (undo_audits or []) if a]
+        if not is_user and audits:
+            urow = QHBoxLayout()
+            urow.addStretch(1)
+            aid = audits[-1]
+            btn_u = QPushButton("Undo", objectName="smallBtn")
+            btn_u.setCursor(Qt.PointingHandCursor)
+            btn_u.clicked.connect(lambda _c=False, i=aid: self.ctrl.undo_action(i))
+            urow.addWidget(btn_u)
+            cl.addLayout(urow)
+            self._undo_buttons[aid] = btn_u
+
+        self.chat_layout.insertWidget(self.chat_layout.count() - 1, card)
+        QTimer.singleShot(10, self._scroll_chat_bottom)
+
+    def mark_undone(self, audit_id: str):
+        btn = self._undo_buttons.get(audit_id)
+        if btn is not None:
+            btn.setText("Undone")
+            btn.setEnabled(False)
+
+    def _scroll_chat_bottom(self):
+        bar = self.chat_scroll.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def load_chat_history(self, rows: list[dict[str, Any]]):
+        if not rows:
+            self._show_empty_hint()
+            return
+        self._has_messages = True
+        self._clear_chat_widgets()
+        for row in rows:
+            self.add_chat_message(row["role"], row["content"])
+
+    def set_pending_approvals(self, pending: list[dict[str, Any]]):
+        if not pending:
+            self._current_approval_id = ""
+            self.approval_bar.hide()
+            return
+        item = pending[0]
+        extra = f" (+{len(pending) - 1} more)" if len(pending) > 1 else ""
+        self._current_approval_id = item["id"]
+        self.lbl_apr_title.setText(f"{item['title']}{extra}")
+        self.lbl_apr_body.setText(item["summary"])
+        self.btn_apr_ok.setText(_esc_btn(item.get("approve_label") or "Approve"))
+        self.approval_bar.show()
+
+    def _submit_input(self):
+        if self._is_running:
+            return
+        text = self.input_box.text().strip()
+        if not text:
+            return
+        self.input_box.clear()
+        self.ctrl.send_prompt(text)
+
+    def _on_send_or_stop(self):
+        if self._is_running:
+            self.ctrl.cancel_run()
+        else:
+            self._submit_input()
+
+    # -- Settings page -------------------------------------------------------
+    def _build_settings_page(self) -> QWidget:
+        outer = QWidget()
+        ol = QVBoxLayout(outer)
+        ol.setContentsMargins(0, 2, 0, 0)
+        ol.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 4, 4)
+        lay.setSpacing(8)
+
+        # Moodle
+        lay.addWidget(QLabel("MOODLE", objectName="section"))
+        mc = QFrame(objectName="card")
+        ml = QVBoxLayout(mc)
+        ml.setContentsMargins(10, 9, 10, 9)
+        ml.setSpacing(6)
+        self.inp_moodle_url = QLineEdit()
+        self.inp_moodle_url.setPlaceholderText("Moodle URL")
+        self.inp_moodle_token = QLineEdit()
+        self.inp_moodle_token.setEchoMode(QLineEdit.Password)
+        self.inp_moodle_token.setPlaceholderText("Moodle token")
+        ml.addWidget(self.inp_moodle_url)
+        ml.addWidget(self.inp_moodle_token)
+
+        mb = QHBoxLayout()
+        mb.setSpacing(4)
+        self.btn_mdl_test = QPushButton("Save", objectName="smallBtn")
+        self.btn_mdl_test.setCursor(Qt.PointingHandCursor)
+        self.btn_mdl_test.clicked.connect(self._on_moodle_save_test)
+        self.btn_mdl_sync = QPushButton("Sync", objectName="smallBtn")
+        self.btn_mdl_sync.setCursor(Qt.PointingHandCursor)
+        self.btn_mdl_sync.clicked.connect(lambda: self.ctrl.sync_moodle(download_files=False))
+        self.btn_mdl_pdfs = QPushButton("Sync PDFs", objectName="smallBtn")
+        self.btn_mdl_pdfs.setCursor(Qt.PointingHandCursor)
+        self.btn_mdl_pdfs.clicked.connect(lambda: self.ctrl.sync_moodle(download_files=True))
+        mb.addWidget(self.btn_mdl_test)
+        mb.addWidget(self.btn_mdl_sync)
+        mb.addWidget(self.btn_mdl_pdfs)
+        mb.addStretch(1)
+        ml.addLayout(mb)
+
+        self.lbl_moodle_status = QLabel("Not connected.", objectName="muted")
+        self.lbl_moodle_status.setWordWrap(True)
+        ml.addWidget(self.lbl_moodle_status)
+        lay.addWidget(mc)
+
+        # Audio
+        lay.addWidget(QLabel("AUDIO", objectName="section"))
+        ac = QFrame(objectName="card")
+        al = QVBoxLayout(ac)
+        al.setContentsMargins(10, 9, 10, 9)
+        al.setSpacing(6)
+        al.addWidget(QLabel("Lecture audio source", objectName="muted"))
+        self.cmb_source = QComboBox()
+        for key, label in AUDIO_SOURCES:
+            self.cmb_source.addItem(label, userData=key)
+        self.cmb_source.currentIndexChanged.connect(self._on_audio_settings_changed)
+        al.addWidget(self.cmb_source)
+
+        self.cmb_mic = QComboBox()
+        self.cmb_mic.currentIndexChanged.connect(self._on_audio_settings_changed)
+        al.addWidget(self.cmb_mic)
+
+        self.cmb_loopback = QComboBox()
+        self.cmb_loopback.currentIndexChanged.connect(self._on_audio_settings_changed)
+        al.addWidget(self.cmb_loopback)
+
+        self.chk_auto_wrap = QCheckBox("Summarize lecture automatically on stop")
+        self.chk_auto_wrap.toggled.connect(self._on_audio_settings_changed)
+        al.addWidget(self.chk_auto_wrap)
+
+        self.chk_reminders = QCheckBox("Ask to start notes when class begins")
+        self.chk_reminders.toggled.connect(self._on_audio_settings_changed)
+        al.addWidget(self.chk_reminders)
+
+        btn_ref = QPushButton("Refresh devices", objectName="smallBtn")
+        btn_ref.setCursor(Qt.PointingHandCursor)
+        btn_ref.clicked.connect(self.refresh_audio_devices)
+        al.addWidget(btn_ref, 0, Qt.AlignLeft)
+        lay.addWidget(ac)
+
+        # Appearance
         lay.addWidget(QLabel("APPEARANCE", objectName="section"))
         theme_row = QHBoxLayout()
         theme_row.setSpacing(6)
@@ -397,121 +767,127 @@ class _CompanionDrawer(QWidget):
         lay.addLayout(theme_row)
 
         sz_row = QHBoxLayout()
-        sz_row.addWidget(QLabel("Size"))
+        sz_row.addWidget(QLabel("Size", objectName="muted"))
         self.slider_size = QSlider(Qt.Horizontal)
         self.slider_size.setRange(64, 168)
         self.slider_size.setValue(self.ctrl.mascot_size)
         self.slider_size.valueChanged.connect(self.ctrl.set_mascot_size)
-        self.lbl_size = QLabel(f"{self.ctrl.mascot_size} px", objectName="badge")
+        self.lbl_size = QLabel(f"{self.ctrl.mascot_size} px", objectName="muted")
         sz_row.addWidget(self.slider_size, 1)
         sz_row.addWidget(self.lbl_size)
         lay.addLayout(sz_row)
 
-        self.chk_cap = QCheckBox("Show scholar graduation cap")
+        self.chk_cap = QCheckBox("Graduation cap")
         self.chk_cap.setChecked(self.ctrl.canvas.show_cap)
         self.chk_cap.toggled.connect(self.ctrl.set_show_cap)
         lay.addWidget(self.chk_cap)
 
+        foot_row = QHBoxLayout()
+        btn_clear = QPushButton("Clear chat", objectName="smallBtn")
+        btn_clear.setCursor(Qt.PointingHandCursor)
+        btn_clear.clicked.connect(self.ctrl.clear_chat_history)
+        foot_row.addWidget(btn_clear)
+        foot_row.addStretch(1)
+        lay.addLayout(foot_row)
+
+        shortcuts = QLabel("Ctrl+Alt+U talk · Ctrl+Alt+L notes · Ctrl+Alt+B mark", objectName="muted")
+        lay.addWidget(shortcuts)
         lay.addStretch(1)
-        return page
 
-    def _build_trace_page(self) -> QWidget:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 2, 0, 0)
-        lay.setSpacing(6)
-        lay.addWidget(QLabel("LIVE TOOL-CALL TRACE (MOCK PREVIEW)", objectName="section"))
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        inner = QWidget()
-        self.trace_layout = QVBoxLayout(inner)
-        self.trace_layout.setContentsMargins(0, 0, 2, 0)
-        self.trace_layout.setSpacing(5)
-        self.trace_layout.addStretch(1)
-        scroll.setWidget(inner)
-        lay.addWidget(scroll, 1)
-        btn_clear = QPushButton("Clear trace")
-        btn_clear.clicked.connect(self.clear_trace)
-        lay.addWidget(btn_clear, 0, Qt.AlignRight)
-        return page
+        scroll.setWidget(page)
+        ol.addWidget(scroll, 1)
+        self.refresh_moodle_settings()
+        self.refresh_audio_devices()
+        return outer
 
-    def _build_approvals_page(self) -> QWidget:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 2, 0, 0)
-        lay.setSpacing(7)
-        lay.addWidget(QLabel("PENDING HUMAN-IN-THE-LOOP APPROVALS", objectName="section"))
+    def refresh_moodle_settings(self):
+        if self.ctrl.runtime is None:
+            return
+        st = self.ctrl.runtime.get_moodle_status()
+        if st.get("moodle_url") and not self.inp_moodle_url.text().strip():
+            self.inp_moodle_url.setText(st["moodle_url"])
+        if st["configured"]:
+            self.inp_moodle_token.setPlaceholderText("Token saved")
+            who = st.get("student_name") or st.get("moodle_url")
+            self.lbl_moodle_status.setText(f"{who} · {st['synced_courses']} courses · {st['open_deadlines']} deadlines")
+        else:
+            self.lbl_moodle_status.setText("Not connected.")
 
-        samples = [
-            ("cal_block", "CALENDAR · REVERSIBLE", "Schedule Assignment 3 Study Blocks",
-             "Wed 16:00-17:30 & Thu 14:00-15:30 linked to CS301 Ch. 4 slides."),
-            ("email_ta", "GMAIL · CONFIRM REQUIRED", "Draft & Send Excuse Email to TA",
-             "To: ta.cs301@uni.edu  |  Subject: Absence for tomorrow's 9am lab"),
-            ("moodle_sub", "MOODLE · PRE-FLIGHT CHECK", "Upload Lab 3 Draft Submission",
-             "File: CS301_Lab3_Final.pdf (1.4 MB) · All 4 rubric sections found."),
-        ]
-        self._approval_cards: dict[str, QFrame] = {}
-        for aid, tag, title, desc in samples:
-            card = QFrame(objectName="card")
-            cl = QVBoxLayout(card)
-            cl.setContentsMargins(10, 8, 10, 8)
-            cl.setSpacing(4)
-            cl.addWidget(QLabel(tag, objectName="badge"), 0, Qt.AlignLeft)
-            cl.addWidget(QLabel(title, objectName="title"))
-            dl = QLabel(desc, objectName="muted")
-            dl.setWordWrap(True)
-            cl.addWidget(dl)
-            brow = QHBoxLayout()
-            ok = QPushButton("Approve", objectName="primary")
-            ok.setCursor(Qt.PointingHandCursor)
-            ok.clicked.connect(lambda _c=False, i=aid: self.ctrl.approve_action(i))
-            no = QPushButton("Reject")
-            no.setCursor(Qt.PointingHandCursor)
-            no.clicked.connect(lambda _c=False, i=aid: self.ctrl.dismiss_action(i))
-            brow.addWidget(ok)
-            brow.addWidget(no)
-            brow.addStretch(1)
-            cl.addLayout(brow)
-            lay.addWidget(card)
-            self._approval_cards[aid] = card
-        lay.addStretch(1)
-        return page
+    def set_moodle_busy(self, busy: bool, message: str = ""):
+        for b in (self.btn_mdl_test, self.btn_mdl_sync, self.btn_mdl_pdfs):
+            b.setEnabled(not busy)
+        if message:
+            self.lbl_moodle_status.setText(message)
 
-    def add_trace(self, step_tag: str, text: str):
-        card = QFrame(objectName="card")
-        row = QHBoxLayout(card)
-        row.setContentsMargins(8, 6, 8, 6)
-        row.setSpacing(7)
-        t_lbl = QLabel(step_tag, objectName="badge")
-        m_lbl = QLabel(text)
-        m_lbl.setWordWrap(True)
-        row.addWidget(t_lbl, 0, Qt.AlignTop)
-        row.addWidget(m_lbl, 1)
-        self.trace_layout.insertWidget(self.trace_layout.count() - 1, card)
+    def _on_moodle_save_test(self):
+        if self.ctrl.runtime is None:
+            return
+        self.ctrl.runtime.save_and_test_moodle_async(
+            moodle_url=self.inp_moodle_url.text().strip(),
+            token=self.inp_moodle_token.text().strip(),
+        )
+        self.inp_moodle_token.clear()
 
-    def clear_trace(self):
-        while self.trace_layout.count() > 1:
-            it = self.trace_layout.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+    def refresh_audio_devices(self):
+        self._syncing_audio_ui = True
+        try:
+            saved = self.ctrl.runtime.get_audio_settings() if self.ctrl.runtime else {
+                "audio_source": "mic",
+                "mic_device_name": "",
+                "loopback_device_name": "",
+                "auto_wrap_up": True,
+                "lecture_reminders": True,
+            }
+            self.cmb_source.setCurrentIndex(max(0, self.cmb_source.findData(saved["audio_source"])))
+
+            self.cmb_mic.clear()
+            self.cmb_mic.addItem("Default microphone", userData="")
+            for _, name in list_input_devices():
+                self.cmb_mic.addItem(name, userData=name)
+            m_idx = self.cmb_mic.findData(saved["mic_device_name"])
+            self.cmb_mic.setCurrentIndex(m_idx if m_idx >= 0 else 0)
+
+            self.cmb_loopback.clear()
+            if loopback_available():
+                self.cmb_loopback.addItem("Default speaker", userData="")
+                for _, name, is_def in list_loopback_devices():
+                    self.cmb_loopback.addItem(f"{name} (default)" if is_def else name, userData=name)
+                l_idx = self.cmb_loopback.findData(saved["loopback_device_name"])
+                self.cmb_loopback.setCurrentIndex(l_idx if l_idx >= 0 else 0)
+            else:
+                self.cmb_loopback.addItem("Loopback unavailable", userData="")
+
+            self.chk_auto_wrap.setChecked(bool(saved["auto_wrap_up"]))
+            self.chk_reminders.setChecked(bool(saved["lecture_reminders"]))
+            self._update_audio_combo_enabled(saved["audio_source"])
+        finally:
+            self._syncing_audio_ui = False
+
+    def _update_audio_combo_enabled(self, source: str):
+        self.cmb_mic.setEnabled(source in ("mic", "both"))
+        self.cmb_loopback.setEnabled(source in ("system", "both") and loopback_available())
+
+    def _on_audio_settings_changed(self):
+        if self._syncing_audio_ui or self.ctrl.runtime is None:
+            return
+        src = str(self.cmb_source.currentData() or "mic")
+        self._update_audio_combo_enabled(src)
+        self.ctrl.runtime.update_audio_settings(
+            audio_source=src,
+            mic_device_name=str(self.cmb_mic.currentData() or ""),
+            loopback_device_name=str(self.cmb_loopback.currentData() or ""),
+            auto_wrap_up=self.chk_auto_wrap.isChecked(),
+            lecture_reminders=self.chk_reminders.isChecked(),
+        )
 
     def select_tab(self, key: str):
-        idx = {"states": 0, "trace": 1, "approvals": 2}.get(key, 0)
-        self.stack.setCurrentIndex(idx)
+        self.stack.setCurrentIndex(0 if key == "chat" else 1)
         for k, b in self.tabs.items():
             b.blockSignals(True)
             b.setChecked(k == key)
             b.blockSignals(False)
 
     def sync_controls(self):
-        for st, b in self.state_btns.items():
-            b.blockSignals(True)
-            b.setChecked(st == self.ctrl.canvas.state)
-            b.blockSignals(False)
-        for tk, b in self.tool_btns.items():
-            b.blockSignals(True)
-            b.setChecked(tk == self.ctrl.canvas.active_tool and self.ctrl.canvas.state == MascotState.WORKING)
-            b.blockSignals(False)
         for k, b in self.theme_btns.items():
             b.blockSignals(True)
             b.setChecked(k == self.ctrl.canvas.theme.key)
@@ -531,7 +907,7 @@ class _CompanionDrawer(QWidget):
 class MascotWindow(QWidget):
     """Main floating 2D desktop mascot window."""
 
-    def __init__(self, initial_size: int = 112):
+    def __init__(self, initial_size: int = 112, runtime: Optional["AgentRuntime"] = None):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Window)
         self.setWindowTitle(APP_NAME)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -539,6 +915,7 @@ class MascotWindow(QWidget):
         self.setMouseTracking(True)
         self.setStyleSheet(GLASS_STYLE)
 
+        self.runtime = runtime
         self.mascot_size = int(initial_size)
         self._drag_offset: Optional[QPoint] = None
         self._press_global: Optional[QPoint] = None
@@ -546,40 +923,47 @@ class MascotWindow(QWidget):
         self._drag_moved: bool = False
         self._hovered_mascot: bool = False
         self._hovered_dock: bool = False
-        self._demo_timers: list[QTimer] = []
+        self._idle_timers: list[QTimer] = []
+        self._bridge: Optional[QtEventBridge] = None
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self.canvas = MascotCanvas(self)
+        self.canvas.simulate_audio = False
         lay.addWidget(self.canvas)
         self.setFixedSize(self.mascot_size, self.mascot_size)
 
-        # Companion floating windows
         self.dock = _HoverDock(
             on_enter=self._on_dock_enter,
             on_leave=self._on_dock_leave,
             actions={
-                "listen": self.toggle_listening,
-                "demo": self.run_demo_flow,
-                "snip": lambda: self.preview_tool("snip", bubble="Snip selected exercise → searching Moodle slides…"),
+                "voice": self.toggle_voice_ask,
+                "notes": self.toggle_listening,
                 "drawer": self.toggle_drawer,
                 "sleep": self.toggle_sleep,
             },
         )
-        self.bubble = _SpeechBubble(on_approve=self.approve_action, on_dismiss=self.dismiss_action)
+        self.bubble = _SpeechBubble(on_approve=self._on_bubble_accept, on_dismiss=self._on_bubble_reject)
         self.drawer = _CompanionDrawer(self)
 
-        # 50 FPS animation loop (very low CPU for simple QPainter vector primitives)
         self._last_tick = time.perf_counter()
         self._anim_timer = QTimer(self, interval=20, timeout=self._tick)
         self._anim_timer.start()
-
         self._hide_dock_timer = QTimer(self, singleShot=True, interval=320, timeout=self._maybe_hide_dock)
+
+        if self.runtime is not None:
+            self._bridge = QtEventBridge(self.runtime.bus, parent=self)
+            self._bridge.connect_handler(self._on_agent_event)
+            self.drawer.load_chat_history(self.runtime.memory.list_messages(limit=24))
+            self._reload_approvals()
+            if self.runtime.memory.list_approvals(status="pending"):
+                self.canvas.set_state(MascotState.NEEDS_APPROVAL, bounce=False)
+        else:
+            self.drawer.load_chat_history([])
 
         self._place_bottom_right()
         self._setup_tray()
         self.drawer.sync_controls()
-        self.drawer.add_trace("READY", f"{APP_NAME} mascot initialized (local demo mode).")
         self.setWindowIcon(make_tray_icon())
 
     def _screen_geo(self):
@@ -595,11 +979,12 @@ class MascotWindow(QWidget):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         self.tray = QSystemTrayIcon(make_tray_icon(), self)
-        self.tray.setToolTip(f"{APP_NAME} (Mascot Draft)")
+        self.tray.setToolTip(APP_NAME)
         m = QMenu()
-        m.addAction("Open UniMate Studio", self.toggle_drawer)
-        m.addAction("Run Demo Flow", self.run_demo_flow)
-        m.addAction("Reset Corner Position", self._reset_position)
+        m.addAction(f"Open {APP_NAME}", self.toggle_drawer)
+        m.addAction("Talk (Ctrl+Alt+U)", self.toggle_voice_ask)
+        m.addAction("Lecture notes (Ctrl+Alt+L)", self.toggle_listening)
+        m.addAction("Settings", self.open_settings)
         m.addSeparator()
         m.addAction("Quit", self.quit_app)
         self.tray.setContextMenu(m)
@@ -616,12 +1001,190 @@ class MascotWindow(QWidget):
         self._last_tick = now
         self.canvas.step(dt)
 
-    # -- companion window anchoring (always stays inside screen bounds!) -----
+    # -- Bubble actions ------------------------------------------------------
+    def _on_bubble_accept(self, kind: str, action_id: str, meta: dict[str, Any]):
+        if kind == "lecture_prompt" and self.runtime is not None:
+            self.runtime.accept_lecture_prompt(
+                action_id,
+                course_code=str(meta.get("course_code", "")),
+                title=str(meta.get("title", "")),
+            )
+        else:
+            self.approve_action(action_id)
+
+    def _on_bubble_reject(self, kind: str, action_id: str, _meta: dict[str, Any]):
+        if kind == "lecture_prompt" and self.runtime is not None:
+            self.runtime.dismiss_lecture_prompt(action_id)
+        else:
+            self.dismiss_action(action_id)
+
+    # -- EventBus handler (Qt main thread) -----------------------------------
+    def _on_agent_event(self, ev: Event):
+        et = ev.type
+        p = ev.payload
+
+        if et == EventType.AUDIO_LEVEL:
+            mode = p.get("mode", "idle")
+            self.canvas.audio_level = float(p.get("level", 0.0)) if mode in ("lecture", "voice") else 0.0
+            return
+
+        if et == EventType.VOICE_STATE:
+            active = bool(p.get("active", False))
+            ready = bool(p.get("ready", True))
+            transcript = str(p.get("transcript", "")).strip()
+            self.drawer.set_voice_active(active)
+            self._sync_dock_flags()
+            if active:
+                title = "Listening..." if ready else "Loading voice..."
+                body = "Just speak." if ready else "One moment."
+                self.drawer.set_activity(title)
+                if not self.drawer.isVisible():
+                    self.show_bubble("", title, body, auto_hide_ms=0)
+            else:
+                self.canvas.audio_level = 0.0
+                if transcript:
+                    self.drawer.set_activity("Thinking...")
+                    if not self.drawer.isVisible():
+                        short_t = (transcript[:92] + "...") if len(transcript) > 95 else transcript
+                        self.show_bubble("", "You", f"\"{short_t}\"", auto_hide_ms=2600)
+                else:
+                    self.drawer.set_activity("")
+                    self.bubble.hide()
+
+        elif et == EventType.LECTURE_STARTED:
+            self.drawer.show_recording_bar(str(p.get("course_code", "")))
+            self._sync_dock_flags()
+
+        elif et == EventType.LECTURE_BOOKMARKED:
+            self.canvas.trigger_bounce(0.14)
+            loc = p.get("locator", "00:00")
+            self.show_bubble("", f"Marked {loc}", "", auto_hide_ms=1600)
+
+        elif et == EventType.LECTURE_STOPPED:
+            self.drawer.hide_recording_bar()
+            self.canvas.audio_level = 0.0
+            chunks = int(p.get("chunk_count", 0))
+            body = "Summarizing notes..." if chunks > 0 else "Saved."
+            self.show_bubble("", "Notes stopped", body, auto_hide_ms=2800)
+            self._sync_dock_flags()
+
+        elif et == EventType.LECTURE_PROMPT:
+            eid = str(p.get("event_id", ""))
+            cc = str(p.get("course_code", ""))
+            ttl = str(p.get("title", "Class"))
+            hhmm = str(p.get("start_at", ""))[-5:]
+            self.show_bubble(
+                "CLASS",
+                f"{ttl} ({hhmm})" if hhmm else ttl,
+                "Start taking notes?",
+                auto_hide_ms=0,
+                action_id=eid,
+                action_kind="lecture_prompt",
+                action_meta={"course_code": cc, "title": ttl},
+                approve_label="Start Notes",
+                reject_label="Not in class",
+                tag_tone="badgeRev",
+            )
+
+        elif et == EventType.MOODLE_STATUS:
+            busy = bool(p.get("busy", False))
+            ok = bool(p.get("ok", True))
+            msg = str(p.get("message", ""))
+            self.drawer.set_moodle_busy(busy, msg)
+            if not busy and ok:
+                self.drawer.refresh_moodle_settings()
+
+        elif et == EventType.RUN_STARTED:
+            self._cancel_idle_timers()
+            self.drawer.set_running(True, "Thinking...")
+            self.drawer.add_chat_message("user", str(p.get("prompt", "")))
+
+        elif et == EventType.STATE_CHANGED:
+            try:
+                st = MascotState(p.get("state", "idle"))
+            except ValueError:
+                st = MascotState.IDLE
+            tool = str(p.get("tool", ""))
+            is_rec = bool(self.runtime and self.runtime.lecture_mgr.is_recording)
+            if st == MascotState.IDLE and is_rec:
+                st = MascotState.LISTENING
+            self.canvas.set_state(st, tool=tool if tool else None)
+            self._sync_dock_flags()
+            if st == MascotState.HAPPY:
+                self._schedule_idle_return(MascotState.HAPPY, delay_ms=1100 if is_rec else 2600)
+
+        elif et == EventType.TOOL_STARTED:
+            badge = str(p.get("badge", ""))
+            _, lbl, _ = TOOL_BADGES.get(badge, ("", "", ""))
+            status = f"Checking {lbl}..." if lbl else "Working..."
+            self.drawer.set_running(True, status)
+            if not self.drawer.isVisible():
+                self.show_bubble("", status, "", auto_hide_ms=2200)
+
+        elif et == EventType.APPROVAL_REQUESTED:
+            self._reload_approvals()
+
+        elif et == EventType.APPROVAL_RESOLVED:
+            decision = str(p.get("decision", ""))
+            summary = str(p.get("summary", ""))
+            self._reload_approvals()
+            if decision == "approved":
+                self.show_bubble("", "Done", summary, auto_hide_ms=3200)
+                self.drawer.add_chat_message("assistant", summary)
+            elif decision == "rejected":
+                self.show_bubble("", "Cancelled", "", auto_hide_ms=1800)
+            elif decision == "failed":
+                self.show_bubble("", "Failed", summary, auto_hide_ms=4000)
+
+        elif et == EventType.ACTION_UNDONE:
+            self.drawer.mark_undone(str(p.get("audit_id", "")))
+            self.show_bubble("", "Undone", str(p.get("summary", "")), auto_hide_ms=2400)
+            if self.runtime is not None and not self.runtime.lecture_mgr.is_recording:
+                self.drawer.hide_recording_bar()
+                self._sync_dock_flags()
+
+        elif et == EventType.ASSISTANT_MESSAGE:
+            self.drawer.add_chat_message(
+                "assistant",
+                str(p.get("text", "")),
+                undo_audits=list(p.get("undoable_audits") or []),
+            )
+
+        elif et == EventType.BUBBLE_NOTICE:
+            aid = str(p.get("approval_id", ""))
+            if not aid and self.drawer.isVisible():
+                return
+            self.show_bubble(
+                str(p.get("tag", "")),
+                str(p.get("title", "")),
+                str(p.get("body", "")),
+                auto_hide_ms=int(p.get("auto_hide_ms", 3800)),
+                action_id=aid,
+                action_kind="approval",
+                approve_label=str(p.get("approve_label", "Approve")),
+            )
+
+        elif et == EventType.RUN_ERROR:
+            self.drawer.add_chat_message("assistant", f"Error: {p.get('error', 'Something went wrong.')}")
+
+        elif et == EventType.RUN_FINISHED:
+            self.drawer.set_running(False)
+            self._reload_approvals()
+            if self.runtime is not None and self.runtime.lecture_mgr.is_recording:
+                self.canvas.set_state(MascotState.LISTENING, bounce=False)
+                self._sync_dock_flags()
+
+    def _reload_approvals(self):
+        if self.runtime is None:
+            return
+        pending = self.runtime.memory.list_approvals(status="pending", limit=20)
+        self.drawer.set_pending_approvals(pending)
+
+    # -- Anchoring -----------------------------------------------------------
     def _reposition_companions(self):
         geo = self._screen_geo()
         mg = self.frameGeometry()
 
-        # Hover dock: prefer below mascot; flip above if close to taskbar
         if self.dock.isVisible():
             dw, dh = self.dock.width(), self.dock.height()
             dx = max(geo.left() + 6, min(geo.right() - dw - 6, mg.center().x() - dw // 2))
@@ -630,7 +1193,6 @@ class MascotWindow(QWidget):
             dy = dy_below if (dy_below + dh <= geo.bottom() - 4) else max(geo.top() + 4, dy_above)
             self.dock.move(dx, dy)
 
-        # Speech bubble: open toward whichever side has more space
         if self.bubble.isVisible():
             bw, bh = self.bubble.width(), self.bubble.height()
             on_right_half = mg.center().x() > geo.center().x()
@@ -639,7 +1201,6 @@ class MascotWindow(QWidget):
             by = max(geo.top() + 8, min(geo.bottom() - bh - 8, mg.center().y() - bh // 2 - 8))
             self.bubble.move(bx, by)
 
-        # Studio drawer: open beside mascot without covering it
         if self.drawer.isVisible():
             pw, ph = self.drawer.width(), self.drawer.height()
             on_right_half = mg.center().x() > geo.center().x()
@@ -648,47 +1209,58 @@ class MascotWindow(QWidget):
             py = max(geo.top() + 8, min(geo.bottom() - ph - 8, mg.bottom() - ph))
             self.drawer.move(px, py)
 
-    # -- public state & demo actions -----------------------------------------
-    def _cancel_demo_timers(self):
-        for t in self._demo_timers:
-            t.stop()
-        self._demo_timers.clear()
+    # -- Actions -------------------------------------------------------------
+    def send_prompt(self, text: str):
+        clean = (text or "").strip()
+        if not clean or self.runtime is None:
+            return
+        if self.runtime.is_sleeping:
+            self.runtime.set_sleeping(False)
+        self.runtime.submit_prompt(clean)
 
-    def preview_state(self, st: MascotState):
-        self._cancel_demo_timers()
-        self.canvas.set_state(st)
-        self.drawer.sync_controls()
-        self._sync_dock_flags()
-        if st == MascotState.LISTENING:
-            self.show_bubble("LIVE · LOCAL", "Listening to lecture…",
-                             "\"Remember, Assignment 3 on Chapter 4 regression is moved to Friday.\"",
-                             auto_hide_ms=5500)
-        elif st == MascotState.THINKING:
-            self.show_bubble("PLANNER", "Reasoning…", "Extracting deadline & matching course CS301.", auto_hide_ms=4000)
-        elif st == MascotState.WORKING:
-            _, lbl, _ = TOOL_BADGES.get(self.canvas.active_tool, ("M", "Moodle", "#f59e0b"))
-            self.show_bubble("TOOL", f"Using {lbl}…", f"Running autonomous {lbl} lookup.", auto_hide_ms=4000)
-        elif st == MascotState.NEEDS_APPROVAL:
-            self.show_bubble("APPROVAL", "Assignment 3 moved to Friday",
-                             "Add 2 free study blocks (Wed 16:00, Thu 14:00) & link Ch. 4 slides?",
-                             action_id="cal_block", approve_label="Add to Calendar")
-        elif st == MascotState.HAPPY:
-            self.show_bubble("DONE", "All set!", "2 study blocks added to Google Calendar.", auto_hide_ms=3200)
-        elif st == MascotState.ERROR:
-            self.show_bubble("ALERT", "Moodle session expired", "Click to reconnect or switch to cached snapshot.", auto_hide_ms=4200)
-        elif st == MascotState.SLEEPING:
-            self.bubble.hide()
-        else:
-            self.bubble.hide()
+    def cancel_run(self):
+        if self.runtime is not None:
+            self.runtime.cancel_current()
+            self.drawer.set_activity("Stopping...")
 
-    def preview_tool(self, tool_key: str, bubble: Optional[str] = None):
-        self._cancel_demo_timers()
-        self.canvas.set_state(MascotState.WORKING, tool=tool_key)
-        self.drawer.sync_controls()
-        self._sync_dock_flags()
-        _, lbl, _ = TOOL_BADGES.get(tool_key, ("M", "Moodle", "#f59e0b"))
-        self.show_bubble("TOOL", f"{lbl}", bubble or f"Querying {lbl} API…", auto_hide_ms=4000)
-        self.drawer.add_trace(lbl.upper(), bubble or f"Invoked {lbl} tool.")
+    def toggle_voice_ask(self):
+        if self.runtime is not None:
+            self.runtime.toggle_voice_ask()
+
+    def toggle_listening(self):
+        if self.runtime is not None:
+            if self.runtime.is_sleeping:
+                self.runtime.set_sleeping(False)
+            self.runtime.toggle_lecture_async()
+
+    def stop_lecture(self):
+        if self.runtime is not None and self.runtime.lecture_mgr.is_recording:
+            self.runtime.stop_lecture_async()
+
+    def bookmark_lecture(self):
+        if self.runtime is not None:
+            self.runtime.bookmark_lecture_async()
+
+    def sync_moodle(self, *, download_files: bool = False):
+        if self.runtime is not None:
+            self.runtime.sync_moodle_async(download_files=download_files)
+
+    def approve_action(self, action_id: str):
+        if self.runtime is not None and action_id:
+            self.runtime.approve_async(action_id)
+
+    def dismiss_action(self, action_id: str):
+        if self.runtime is not None and action_id:
+            self.runtime.reject_async(action_id)
+
+    def undo_action(self, audit_id: str):
+        if self.runtime is not None and audit_id:
+            self.runtime.undo_async(audit_id)
+
+    def clear_chat_history(self):
+        if self.runtime is not None:
+            self.runtime.memory.clear_messages()
+        self.drawer.load_chat_history([])
 
     def set_theme(self, key: str):
         self.canvas.set_theme(key)
@@ -709,106 +1281,71 @@ class MascotWindow(QWidget):
         self._reposition_companions()
         self.drawer.sync_controls()
 
-    def toggle_listening(self):
-        if self.canvas.state == MascotState.LISTENING:
-            self.preview_state(MascotState.IDLE)
-        else:
-            self.preview_state(MascotState.LISTENING)
-
     def toggle_sleep(self):
-        if self.canvas.state == MascotState.SLEEPING:
-            self.preview_state(MascotState.IDLE)
-            self.canvas.trigger_bounce(0.14)
-        else:
-            self.preview_state(MascotState.SLEEPING)
+        sleeping = self.canvas.state != MascotState.SLEEPING
+        self._cancel_idle_timers()
+        self.canvas.set_state(MascotState.SLEEPING if sleeping else MascotState.IDLE)
+        if self.runtime is not None:
+            self.runtime.set_sleeping(sleeping)
+        self.bubble.hide()
+        self._sync_dock_flags()
 
     def toggle_drawer(self):
         if self.drawer.isVisible():
             self.drawer.hide()
         else:
-            self.drawer.sync_controls()
-            self.drawer.show()
-            self.drawer.raise_()
-            self._reposition_companions()
+            self._open_drawer_tab("chat")
         self._sync_dock_flags()
+
+    def open_settings(self):
+        self._open_drawer_tab("settings")
+        self._sync_dock_flags()
+
+    def _open_drawer_tab(self, tab: str):
+        self.drawer.sync_controls()
+        self.drawer.refresh_moodle_settings()
+        self._reload_approvals()
+        self.drawer.select_tab(tab)
+        self.drawer.show()
+        self.drawer.raise_()
+        self.drawer.activateWindow()
+        self._reposition_companions()
+        if tab == "chat":
+            self.drawer.input_box.setFocus()
 
     def show_bubble(self, tag: str, title: str, body: str, **kwargs):
         self.bubble.show_message(tag, title, body, **kwargs)
         self._reposition_companions()
 
-    def approve_action(self, action_id: str):
-        labels = {
-            "cal_block": "Added 2 CS301 study blocks to Calendar.",
-            "email_ta": "Sent absence email to ta.cs301@uni.edu.",
-            "moodle_sub": "Uploaded CS301_Lab3_Final.pdf as Moodle draft.",
-        }
-        msg = labels.get(action_id, "Action approved and executed.")
-        self.drawer.add_trace("APPROVED", msg)
-        self.canvas.set_state(MascotState.HAPPY)
-        self.drawer.sync_controls()
-        self.show_bubble("DONE", "Approved!", msg, auto_hide_ms=3400)
-        t = QTimer(self, singleShot=True, timeout=lambda: self._return_idle_if(MascotState.HAPPY))
-        t.start(3000)
-        self._demo_timers.append(t)
+    def _cancel_idle_timers(self):
+        for t in self._idle_timers:
+            t.stop()
+        self._idle_timers.clear()
 
-    def dismiss_action(self, action_id: str):
-        self.drawer.add_trace("DISMISSED", f"User deferred '{action_id}'.")
-        self.canvas.set_state(MascotState.IDLE)
-        self.drawer.sync_controls()
+    def _schedule_idle_return(self, expected: MascotState, delay_ms: int = 2600):
+        t = QTimer(self, singleShot=True, timeout=lambda: self._return_idle_if(expected))
+        t.start(delay_ms)
+        self._idle_timers.append(t)
 
     def _return_idle_if(self, expected: MascotState):
-        if self.canvas.state == expected:
-            self.canvas.set_state(MascotState.IDLE, bounce=False)
-            self.drawer.sync_controls()
-            self._sync_dock_flags()
+        if self.canvas.state != expected:
+            return
+        if self.runtime is not None and self.runtime.lecture_mgr.is_recording:
+            nxt = MascotState.LISTENING
+        elif self.runtime is not None and self.runtime.memory.list_approvals(status="pending"):
+            nxt = MascotState.NEEDS_APPROVAL
+        else:
+            nxt = MascotState.IDLE
+        self.canvas.set_state(nxt, bounce=False)
+        self._sync_dock_flags()
 
-    def run_demo_flow(self):
-        """Play a choreographed 10-second preview of the Lecture → Moodle → Calendar loop."""
-        self._cancel_demo_timers()
-        self.drawer.clear_trace()
-        steps = [
-            (0, lambda: (
-                self.canvas.set_state(MascotState.LISTENING),
-                self.drawer.add_trace("1 · ASR", "Local lecture capture: \"Assignment 3 moved to Friday; review Ch. 4 slide 12.\""),
-                self.show_bubble("LECTURE · LOCAL", "Listening…",
-                                 "\"Assignment 3 is moved to Friday, review Ch. 4 slide 12.\"", auto_hide_ms=2600),
-            )),
-            (2500, lambda: (
-                self.canvas.set_state(MascotState.THINKING),
-                self.drawer.add_trace("2 · PLAN", "Detected deadline change → planning Moodle + Calendar lookup."),
-                self.show_bubble("PLANNER", "Deadline detected", "Cross-checking Moodle & Calendar…", auto_hide_ms=2100),
-            )),
-            (4400, lambda: (
-                self.canvas.set_state(MascotState.WORKING, tool="moodle"),
-                self.drawer.add_trace("3 · MOODLE", "Matched CS301 Assignment 3 · downloaded Chapter_4_Slides.pdf."),
-                self.show_bubble("MOODLE", "Found CS301 Assignment 3", "Indexed Chapter 4 slides (Slide 12 linked).", auto_hide_ms=2200),
-            )),
-            (6500, lambda: (
-                self.canvas.set_state(MascotState.WORKING, tool="calendar"),
-                self.drawer.add_trace("4 · CALENDAR", "Found 2 open slots: Wed 16:00-17:30 & Thu 14:00-15:30."),
-                self.show_bubble("CALENDAR", "Checking free slots…", "Found Wed 16:00 & Thu 14:00 open.", auto_hide_ms=2000),
-            )),
-            (8400, lambda: (
-                self.canvas.set_state(MascotState.NEEDS_APPROVAL),
-                self.drawer.add_trace("5 · GATE", "Waiting for 1-click user approval before writing Calendar."),
-                self.show_bubble("APPROVAL", "Assignment 3 moved to Friday",
-                                 "Schedule Wed 16:00 & Thu 14:00 study blocks with Ch. 4 slides attached?",
-                                 action_id="cal_block", approve_label="Approve & Add"),
-            )),
-        ]
-        for delay_ms, fn in steps:
-            def _run(f=fn):
-                f()
-                self.drawer.sync_controls()
-                self._sync_dock_flags()
-            t = QTimer(self, singleShot=True, timeout=_run)
-            t.start(delay_ms)
-            self._demo_timers.append(t)
-
-    # -- hover dock coordination ---------------------------------------------
+    # -- Hover dock ----------------------------------------------------------
     def _sync_dock_flags(self):
+        voice = bool(self.runtime and self.runtime.lecture_mgr.is_voice_active)
+        rec = bool(self.runtime and self.runtime.lecture_mgr.is_recording)
         self.dock.set_active_flags(
-            listening=(self.canvas.state == MascotState.LISTENING),
+            voice=voice,
+            recording=rec,
             sleeping=(self.canvas.state == MascotState.SLEEPING),
             drawer_open=self.drawer.isVisible(),
         )
@@ -833,7 +1370,7 @@ class MascotWindow(QWidget):
         if not self._hovered_mascot and not self._hovered_dock:
             self.dock.hide()
 
-    # -- Qt mouse, wheel & context menu events -------------------------------
+    # -- Mouse, wheel & context menu -----------------------------------------
     def enterEvent(self, e):
         super().enterEvent(e)
         self._hovered_mascot = True
@@ -873,7 +1410,6 @@ class MascotWindow(QWidget):
             self._press_global = None
             self._drag_moved = False
             if moved:
-                # Soft magnetic snap if dropped close to left/right screen edge
                 geo = self._screen_geo()
                 x, y = self.x(), self.y()
                 if abs(x - (geo.left() + 14)) <= 28:
@@ -888,14 +1424,6 @@ class MascotWindow(QWidget):
                 self.canvas.trigger_bounce(0.14)
                 self.toggle_drawer()
 
-    def mouseDoubleClickEvent(self, e):
-        if e.button() == Qt.LeftButton:
-            self.canvas.set_state(MascotState.HAPPY)
-            self.drawer.sync_controls()
-            t = QTimer(self, singleShot=True, timeout=lambda: self._return_idle_if(MascotState.HAPPY))
-            t.start(1600)
-            self._demo_timers.append(t)
-
     def wheelEvent(self, e):
         if e.modifiers() & Qt.ControlModifier:
             delta = 8 if e.angleDelta().y() > 0 else -8
@@ -907,51 +1435,30 @@ class MascotWindow(QWidget):
     def contextMenuEvent(self, e):
         menu = QMenu(self)
         menu.setStyleSheet(GLASS_STYLE)
-        menu.addAction("Open UniMate Studio", self.toggle_drawer)
-        menu.addAction("▶  Run Agent Demo Flow", self.run_demo_flow)
+        menu.addAction(f"Open {APP_NAME}", self.toggle_drawer)
+        menu.addAction("Talk (Ctrl+Alt+U)", self.toggle_voice_ask)
+        is_rec = bool(self.runtime and self.runtime.lecture_mgr.is_recording)
+        menu.addAction("Stop notes (Ctrl+Alt+L)" if is_rec else "Start notes (Ctrl+Alt+L)", self.toggle_listening)
+        if is_rec:
+            menu.addAction("Bookmark moment (Ctrl+Alt+B)", self.bookmark_lecture)
         menu.addSeparator()
-
-        st_menu = menu.addMenu("State")
-        for st in MascotState:
-            act = st_menu.addAction(STATE_LABELS[st])
-            act.setCheckable(True)
-            act.setChecked(self.canvas.state == st)
-            act.triggered.connect(lambda _c=False, s=st: self.preview_state(s))
-
-        th_menu = menu.addMenu("Theme")
-        grp = QActionGroup(self)
-        for key, th in THEMES.items():
-            act = th_menu.addAction(th.label)
-            act.setCheckable(True)
-            act.setChecked(self.canvas.theme.key == key)
-            act.triggered.connect(lambda _c=False, k=key: self.set_theme(k))
-            grp.addAction(act)
-
-        sz_menu = menu.addMenu("Size")
-        for label, px in (("Mini (72 px)", 72), ("Small (92 px)", 92), ("Default (112 px)", 112), ("Stage Demo (148 px)", 148)):
-            act = sz_menu.addAction(label)
-            act.setCheckable(True)
-            act.setChecked(abs(self.mascot_size - px) <= 6)
-            act.triggered.connect(lambda _c=False, v=px: self.set_mascot_size(v))
-
-        act_cap = menu.addAction("Scholar graduation cap")
-        act_cap.setCheckable(True)
-        act_cap.setChecked(self.canvas.show_cap)
-        act_cap.toggled.connect(self.set_show_cap)
-
-        menu.addSeparator()
-        menu.addAction("Wake up" if self.canvas.state == MascotState.SLEEPING else "Sleep mode", self.toggle_sleep)
-        menu.addAction("Reset corner position", self._reset_position)
+        menu.addAction("Settings", self.open_settings)
+        menu.addAction("Wake up" if self.canvas.state == MascotState.SLEEPING else "Sleep", self.toggle_sleep)
+        menu.addAction("Reset position", self._reset_position)
         menu.addSeparator()
         menu.addAction("Quit", self.quit_app)
         menu.exec(e.globalPos())
 
     def quit_app(self):
-        self._cancel_demo_timers()
+        self._cancel_idle_timers()
         self._anim_timer.stop()
+        if self._bridge is not None:
+            self._bridge.close()
         self.dock.close()
         self.bubble.close()
         self.drawer.close()
         if self.tray:
             self.tray.hide()
+        if self.runtime is not None:
+            self.runtime.shutdown()
         QApplication.instance().quit()

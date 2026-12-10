@@ -1,0 +1,1116 @@
+"""Local-first SQLite memory store for UniMate (with FTS5 course/note search)."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Optional
+
+
+def _now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:8]}"
+
+
+def _sanitize_fts_query(raw: str) -> str:
+    """Quote tokens safely for SQLite FTS5 syntax (prevents punctuation parse errors)."""
+    tokens = re.findall(r"[A-Za-z0-9_À-ÖØ-öø-ÿ]{2,}", raw or "")
+    if not tokens:
+        return ""
+    unique = list(dict.fromkeys(t.lower() for t in tokens))
+    return " OR ".join(f'"{t}"*' for t in unique[:12])
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS courses (
+    code        TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    professor   TEXT NOT NULL DEFAULT '',
+    ta_email    TEXT NOT NULL DEFAULT '',
+    moodle_id   TEXT NOT NULL DEFAULT '',
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS deadlines (
+    id          TEXT PRIMARY KEY,
+    course_code TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    due_at      TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'open',
+    source      TEXT NOT NULL DEFAULT 'moodle',
+    notes       TEXT NOT NULL DEFAULT '',
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS course_materials (
+    id          TEXT PRIMARY KEY,
+    course_code TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    filename    TEXT NOT NULL,
+    slide_ref   TEXT NOT NULL DEFAULT '',
+    summary     TEXT NOT NULL DEFAULT '',
+    url         TEXT NOT NULL DEFAULT '',
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS calendar_events (
+    id          TEXT PRIMARY KEY,
+    title       TEXT NOT NULL,
+    course_code TEXT NOT NULL DEFAULT '',
+    start_at    TEXT NOT NULL,
+    end_at      TEXT NOT NULL,
+    location    TEXT NOT NULL DEFAULT '',
+    notes       TEXT NOT NULL DEFAULT '',
+    source      TEXT NOT NULL DEFAULT 'local',
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notes (
+    id          TEXT PRIMARY KEY,
+    course_code TEXT NOT NULL DEFAULT '',
+    title       TEXT NOT NULL,
+    content_md  TEXT NOT NULL,
+    tags        TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lectures (
+    id            TEXT PRIMARY KEY,
+    course_code   TEXT NOT NULL,
+    title         TEXT NOT NULL,
+    started_at    TEXT NOT NULL,
+    ended_at      TEXT NOT NULL DEFAULT '',
+    transcript_md TEXT NOT NULL DEFAULT '',
+    summary_md    TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_type TEXT NOT NULL,
+    source_id   TEXT NOT NULL,
+    course_code TEXT NOT NULL DEFAULT '',
+    title       TEXT NOT NULL DEFAULT '',
+    locator     TEXT NOT NULL DEFAULT '',
+    content     TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    course_code,
+    title,
+    locator,
+    content,
+    content='chunks',
+    content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+    INSERT INTO chunks_fts(rowid, course_code, title, locator, content)
+    VALUES (new.id, new.course_code, new.title, new.locator, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, course_code, title, locator, content)
+    VALUES ('delete', old.id, old.course_code, old.title, old.locator, old.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, course_code, title, locator, content)
+    VALUES ('delete', old.id, old.course_code, old.title, old.locator, old.content);
+    INSERT INTO chunks_fts(rowid, course_code, title, locator, content)
+    VALUES (new.id, new.course_code, new.title, new.locator, new.content);
+END;
+
+CREATE TABLE IF NOT EXISTS emails (
+    id          TEXT PRIMARY KEY,
+    recipient   TEXT NOT NULL,
+    subject     TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'draft',
+    sent_at     TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS submissions (
+    id               TEXT PRIMARY KEY,
+    course_code      TEXT NOT NULL,
+    assignment_title TEXT NOT NULL,
+    filename         TEXT NOT NULL,
+    file_size_kb     INTEGER NOT NULL DEFAULT 0,
+    rubric_json      TEXT NOT NULL DEFAULT '[]',
+    status           TEXT NOT NULL DEFAULT 'draft_ready',
+    submitted_at     TEXT NOT NULL DEFAULT '',
+    created_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id                 TEXT PRIMARY KEY,
+    run_id             TEXT NOT NULL,
+    tool_name          TEXT NOT NULL,
+    badge_key          TEXT NOT NULL DEFAULT 'search',
+    risk_tier          TEXT NOT NULL DEFAULT 'confirm',
+    title              TEXT NOT NULL,
+    summary            TEXT NOT NULL,
+    args_json          TEXT NOT NULL,
+    approve_label      TEXT NOT NULL DEFAULT 'Approve',
+    status             TEXT NOT NULL DEFAULT 'pending',
+    resolution_summary TEXT NOT NULL DEFAULT '',
+    created_at         TEXT NOT NULL,
+    resolved_at        TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id          TEXT PRIMARY KEY,
+    run_id      TEXT NOT NULL,
+    approval_id TEXT NOT NULL DEFAULT '',
+    tool_name   TEXT NOT NULL,
+    risk_tier   TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    args_json   TEXT NOT NULL,
+    result_json TEXT NOT NULL DEFAULT '{}',
+    undo_json   TEXT NOT NULL DEFAULT '',
+    undone      INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id      TEXT NOT NULL DEFAULT '',
+    role        TEXT NOT NULL,
+    content     TEXT NOT NULL,
+    meta_json   TEXT NOT NULL DEFAULT '{}',
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS preferences (
+    key         TEXT PRIMARY KEY,
+    value_json  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS flashcards (
+    id          TEXT PRIMARY KEY,
+    course_code TEXT NOT NULL DEFAULT '',
+    lecture_id  TEXT NOT NULL DEFAULT '',
+    deck_title  TEXT NOT NULL,
+    front       TEXT NOT NULL,
+    back        TEXT NOT NULL,
+    tag         TEXT NOT NULL DEFAULT '',
+    csv_path    TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+"""
+
+
+class MemoryStore:
+    """Thread-safe SQLite repository powering UniMate's local memory & audit trail."""
+
+    def __init__(self, db_path: Path | str):
+        self.db_path = Path(db_path)
+        self._is_memory = str(db_path) == ":memory:"
+        if not self._is_memory:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            if not self._is_memory:
+                self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.executescript(SCHEMA_SQL)
+            self._migrate_schema()
+            self._conn.commit()
+
+    def _migrate_schema(self) -> None:
+        table_migrations: dict[str, tuple[tuple[str, str], ...]] = {
+            "lectures": (
+                ("audio_source", "TEXT NOT NULL DEFAULT 'mic'"),
+                ("duration_s", "INTEGER NOT NULL DEFAULT 0"),
+                ("chunk_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("signals_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("bookmarks_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("md_path", "TEXT NOT NULL DEFAULT ''"),
+            ),
+            "courses": (
+                ("url", "TEXT NOT NULL DEFAULT ''"),
+                ("is_inprogress", "INTEGER NOT NULL DEFAULT 1"),
+                ("enddate", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_synced_at", "TEXT NOT NULL DEFAULT ''"),
+                ("source", "TEXT NOT NULL DEFAULT 'moodle'"),
+            ),
+            "deadlines": (
+                ("moodle_assign_id", "TEXT NOT NULL DEFAULT ''"),
+                ("moodle_course_id", "TEXT NOT NULL DEFAULT ''"),
+                ("submission_status", "TEXT NOT NULL DEFAULT ''"),
+                ("max_grade", "TEXT NOT NULL DEFAULT ''"),
+            ),
+            "course_materials": (
+                ("moodle_course_id", "TEXT NOT NULL DEFAULT ''"),
+                ("section_name", "TEXT NOT NULL DEFAULT 'General'"),
+                ("module_name", "TEXT NOT NULL DEFAULT ''"),
+                ("local_path", "TEXT NOT NULL DEFAULT ''"),
+                ("sha256", "TEXT NOT NULL DEFAULT ''"),
+                ("file_size", "INTEGER NOT NULL DEFAULT 0"),
+                ("timemodified", "INTEGER NOT NULL DEFAULT 0"),
+                ("is_cached", "INTEGER NOT NULL DEFAULT 0"),
+                ("indexed", "INTEGER NOT NULL DEFAULT 0"),
+            ),
+        }
+        for table, specs in table_migrations.items():
+            cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            for col, ddl in specs:
+                if col not in cols:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _rows(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        with self._lock:
+            cur = self._conn.execute(sql, params)
+            return [dict(r) for r in cur.fetchall()]
+
+    def _one(self, sql: str, params: tuple[Any, ...] = ()) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+            return dict(row) if row is not None else None
+
+    # -- Courses, Deadlines & Materials --------------------------------------
+    def list_courses(self, *, active_only: bool = False) -> list[dict[str, Any]]:
+        if active_only:
+            return self._rows("SELECT * FROM courses WHERE is_inprogress = 1 ORDER BY code ASC")
+        return self._rows("SELECT * FROM courses ORDER BY is_inprogress DESC, code ASC")
+
+    def get_course_by_moodle_id_or_code(self, key: str) -> Optional[dict[str, Any]]:
+        q = (key or "").strip()
+        if not q:
+            return None
+        row = self._one("SELECT * FROM courses WHERE moodle_id = ? OR UPPER(code) = UPPER(?) LIMIT 1", (q, q))
+        if row is not None:
+            return row
+        return self._one("SELECT * FROM courses WHERE LOWER(name) LIKE ? OR LOWER(code) LIKE ? LIMIT 1", (f"%{q.lower()}%", f"%{q.lower()}%"))
+
+    def upsert_moodle_course(
+        self,
+        *,
+        moodle_id: str,
+        code: str,
+        name: str,
+        url: str = "",
+        is_inprogress: bool = True,
+        enddate: int = 0,
+    ) -> dict[str, Any]:
+        ts = _now_iso()
+        mid = str(moodle_id).strip()
+        clean_code = (code or f"COURSE-{mid}").strip()
+        with self._lock:
+            existing = self._one("SELECT * FROM courses WHERE moodle_id = ?", (mid,))
+            if existing is not None:
+                self._conn.execute(
+                    "UPDATE courses SET name=?, url=?, is_inprogress=?, enddate=?, source='moodle', updated_at=? WHERE moodle_id=?",
+                    (name.strip(), url, 1 if is_inprogress else 0, int(enddate or 0), ts, mid),
+                )
+                code_pk = existing["code"]
+            else:
+                # Ensure unique primary key `code` even if two semesters share shortname.
+                clash = self._one("SELECT code FROM courses WHERE code = ?", (clean_code,))
+                code_pk = f"{clean_code} ({mid})" if clash is not None else clean_code
+                self._conn.execute(
+                    """
+                    INSERT INTO courses(code, name, professor, ta_email, moodle_id, url, is_inprogress, enddate, last_synced_at, source, updated_at)
+                    VALUES (?, ?, '', '', ?, ?, ?, ?, '', 'moodle', ?)
+                    """,
+                    (code_pk, name.strip(), mid, url, 1 if is_inprogress else 0, int(enddate or 0), ts),
+                )
+            self._conn.commit()
+            row = self._one("SELECT * FROM courses WHERE code = ?", (code_pk,))
+            assert row is not None
+            return row
+
+    def mark_inactive_moodle_courses(self, active_moodle_ids: set[str]) -> None:
+        with self._lock:
+            if active_moodle_ids:
+                ph = ",".join("?" for _ in active_moodle_ids)
+                self._conn.execute(
+                    f"UPDATE courses SET is_inprogress = 0 WHERE source = 'moodle' AND moodle_id NOT IN ({ph})",
+                    list(active_moodle_ids),
+                )
+            else:
+                self._conn.execute("UPDATE courses SET is_inprogress = 0 WHERE source = 'moodle'")
+            self._conn.commit()
+
+    def mark_course_synced(self, moodle_id: str) -> None:
+        ts = _now_iso()
+        with self._lock:
+            self._conn.execute("UPDATE courses SET last_synced_at = ?, updated_at = ? WHERE moodle_id = ?", (ts, ts, str(moodle_id)))
+            self._conn.commit()
+
+    def upsert_moodle_assignment(
+        self,
+        *,
+        moodle_assign_id: str,
+        moodle_course_id: str,
+        course_code: str,
+        title: str,
+        due_at: str,
+        notes: str = "",
+        max_grade: str = "",
+        submission_status: str = "",
+    ) -> dict[str, Any]:
+        ts = _now_iso()
+        aid = str(moodle_assign_id).strip()
+        did = f"mdl_a_{aid}"
+        with self._lock:
+            prev = self._one("SELECT * FROM deadlines WHERE id = ? OR moodle_assign_id = ?", (did, aid))
+            if prev is not None:
+                status = "done" if submission_status == "submitted" else prev["status"]
+                self._conn.execute(
+                    """
+                    UPDATE deadlines
+                    SET course_code=?, title=?, due_at=?, status=?, source='moodle_ws',
+                        notes=?, moodle_assign_id=?, moodle_course_id=?,
+                        submission_status=CASE WHEN ?!='' THEN ? ELSE submission_status END,
+                        max_grade=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        course_code.strip(),
+                        title.strip(),
+                        due_at,
+                        status,
+                        notes,
+                        aid,
+                        str(moodle_course_id),
+                        submission_status,
+                        submission_status,
+                        max_grade,
+                        ts,
+                        prev["id"],
+                    ),
+                )
+                did = prev["id"]
+            else:
+                status = "done" if submission_status == "submitted" else "open"
+                self._conn.execute(
+                    """
+                    INSERT INTO deadlines(id, course_code, title, due_at, status, source, notes, moodle_assign_id, moodle_course_id, submission_status, max_grade, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 'moodle_ws', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (did, course_code.strip(), title.strip(), due_at, status, notes, aid, str(moodle_course_id), submission_status, max_grade, ts),
+                )
+            self._conn.commit()
+            row = self._one("SELECT * FROM deadlines WHERE id = ?", (did,))
+            assert row is not None
+            return row
+
+    def get_material_by_id(self, material_id: str) -> Optional[dict[str, Any]]:
+        return self._one("SELECT * FROM course_materials WHERE id = ?", (material_id,))
+
+    def get_material_by_url(self, url: str) -> Optional[dict[str, Any]]:
+        return self._one("SELECT * FROM course_materials WHERE url = ?", (url,))
+
+    def upsert_moodle_material(
+        self,
+        *,
+        course_code: str,
+        moodle_course_id: str,
+        url: str,
+        filename: str,
+        section_name: str = "General",
+        module_name: str = "",
+        local_path: str = "",
+        sha256: str = "",
+        file_size: int = 0,
+        timemodified: int = 0,
+        is_cached: bool = False,
+        indexed: bool = False,
+        summary: str = "",
+    ) -> dict[str, Any]:
+        ts = _now_iso()
+        with self._lock:
+            prev = self._one("SELECT * FROM course_materials WHERE url = ?", (url,))
+            title = module_name.strip() or filename.strip()
+            if prev is not None:
+                mid = prev["id"]
+                self._conn.execute(
+                    """
+                    UPDATE course_materials
+                    SET course_code=?, moodle_course_id=?, title=?, filename=?, section_name=?, module_name=?,
+                        local_path=?, sha256=?, file_size=?, timemodified=?, is_cached=?, indexed=?,
+                        summary=CASE WHEN ?!='' THEN ? ELSE summary END, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        course_code.strip(),
+                        str(moodle_course_id),
+                        title,
+                        filename.strip(),
+                        section_name.strip() or "General",
+                        module_name.strip(),
+                        local_path,
+                        sha256,
+                        int(file_size or 0),
+                        int(timemodified or 0),
+                        1 if is_cached else 0,
+                        1 if indexed else 0,
+                        summary,
+                        summary,
+                        ts,
+                        mid,
+                    ),
+                )
+            else:
+                mid = _new_id("mat")
+                self._conn.execute(
+                    """
+                    INSERT INTO course_materials(id, course_code, moodle_course_id, title, filename, slide_ref, summary, url, section_name, module_name, local_path, sha256, file_size, timemodified, is_cached, indexed, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mid,
+                        course_code.strip(),
+                        str(moodle_course_id),
+                        title,
+                        filename.strip(),
+                        section_name.strip() or "General",
+                        summary,
+                        url,
+                        section_name.strip() or "General",
+                        module_name.strip(),
+                        local_path,
+                        sha256,
+                        int(file_size or 0),
+                        int(timemodified or 0),
+                        1 if is_cached else 0,
+                        1 if indexed else 0,
+                        ts,
+                    ),
+                )
+            self._conn.commit()
+            row = self._one("SELECT * FROM course_materials WHERE id = ?", (mid,))
+            assert row is not None
+            return row
+
+    def replace_source_chunks(
+        self,
+        *,
+        source_type: str,
+        source_id: str,
+        course_code: str,
+        title: str,
+        pages: list[tuple[str, str]],
+    ) -> int:
+        """Atomically replace indexed FTS5 chunks for a material/document."""
+        ts = _now_iso()
+        cc = course_code.strip().upper()
+        with self._lock:
+            self._conn.execute("DELETE FROM chunks WHERE source_type = ? AND source_id = ?", (source_type, source_id))
+            count = 0
+            for locator, content in pages:
+                txt = (content or "").strip()
+                if not txt:
+                    continue
+                self._conn.execute(
+                    "INSERT INTO chunks(source_type, source_id, course_code, title, locator, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (source_type, source_id, cc, title.strip(), locator.strip(), txt, ts),
+                )
+                count += 1
+            self._conn.commit()
+            return count
+
+    def upsert_moodle_calendar_event(
+        self,
+        *,
+        event_id: str,
+        title: str,
+        course_code: str,
+        start_at: str,
+        end_at: str,
+        location: str = "",
+        notes: str = "",
+    ) -> None:
+        ts = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO calendar_events(id, title, course_code, start_at, end_at, location, notes, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'calendar', ?)
+                """,
+                (event_id, title.strip(), course_code.strip(), start_at, end_at, location.strip(), notes.strip(), ts),
+            )
+            self._conn.commit()
+
+    def list_deadlines(self, course_code: str = "", include_done: bool = False) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if course_code.strip():
+            clauses.append("UPPER(course_code) = UPPER(?)")
+            params.append(course_code.strip())
+        if not include_done:
+            clauses.append("status != 'done'")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        return self._rows(f"SELECT * FROM deadlines {where} ORDER BY due_at ASC", tuple(params))
+
+    def get_deadline(self, deadline_id: str) -> Optional[dict[str, Any]]:
+        return self._one("SELECT * FROM deadlines WHERE id = ?", (deadline_id,))
+
+    def upsert_deadline(
+        self,
+        *,
+        course_code: str,
+        title: str,
+        due_at: str,
+        notes: str = "",
+        source: str = "agent",
+        status: str = "open",
+        deadline_id: str = "",
+    ) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
+        """Insert or update a deadline; returns ``(new_row, previous_row_or_None)``."""
+        ts = _now_iso()
+        cc = course_code.strip().upper()
+        with self._lock:
+            prev = None
+            if deadline_id:
+                prev = self._one("SELECT * FROM deadlines WHERE id = ?", (deadline_id,))
+            if prev is None:
+                prev = self._one(
+                    "SELECT * FROM deadlines WHERE UPPER(course_code) = ? AND LOWER(title) LIKE ?",
+                    (cc, f"%{title.strip().lower()[:28]}%"),
+                )
+            if prev is not None:
+                did = prev["id"]
+                merged_notes = notes if notes else prev["notes"]
+                self._conn.execute(
+                    "UPDATE deadlines SET course_code=?, title=?, due_at=?, status=?, source=?, notes=?, updated_at=? WHERE id=?",
+                    (cc, title.strip() or prev["title"], due_at.strip(), status, source, merged_notes, ts, did),
+                )
+            else:
+                did = deadline_id or _new_id("dl")
+                self._conn.execute(
+                    "INSERT INTO deadlines(id, course_code, title, due_at, status, source, notes, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (did, cc, title.strip(), due_at.strip(), status, source, notes, ts),
+                )
+            self._conn.commit()
+            row = self._one("SELECT * FROM deadlines WHERE id = ?", (did,))
+            assert row is not None
+            return row, prev
+
+    def restore_deadline(self, deadline_id: str, prev: Optional[dict[str, Any]]) -> None:
+        with self._lock:
+            if prev is None:
+                self._conn.execute("DELETE FROM deadlines WHERE id = ?", (deadline_id,))
+            else:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO deadlines(id, course_code, title, due_at, status, source, notes, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (prev["id"], prev["course_code"], prev["title"], prev["due_at"], prev["status"], prev["source"], prev["notes"], prev["updated_at"]),
+                )
+            self._conn.commit()
+
+    def list_materials(self, course_code: str = "") -> list[dict[str, Any]]:
+        if course_code.strip():
+            return self._rows(
+                "SELECT * FROM course_materials WHERE UPPER(course_code) = UPPER(?) ORDER BY id ASC",
+                (course_code.strip(),),
+            )
+        return self._rows("SELECT * FROM course_materials ORDER BY course_code ASC, id ASC")
+
+    # -- Calendar ------------------------------------------------------------
+    def list_calendar_events(self, days_ahead: int = 7) -> list[dict[str, Any]]:
+        start = datetime.now().date().isoformat()
+        end = (datetime.now().date() + timedelta(days=max(1, days_ahead))).isoformat() + " 23:59"
+        return self._rows(
+            "SELECT * FROM calendar_events WHERE start_at >= ? AND start_at <= ? ORDER BY start_at ASC",
+            (start, end),
+        )
+
+    def create_calendar_event(
+        self,
+        *,
+        title: str,
+        start_at: str,
+        end_at: str,
+        course_code: str = "",
+        location: str = "",
+        notes: str = "",
+        source: str = "unimate",
+    ) -> dict[str, Any]:
+        eid = _new_id("ev")
+        ts = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO calendar_events(id, title, course_code, start_at, end_at, location, notes, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (eid, title.strip(), course_code.strip().upper(), start_at.strip(), end_at.strip(), location.strip(), notes.strip(), source, ts),
+            )
+            self._conn.commit()
+            row = self._one("SELECT * FROM calendar_events WHERE id = ?", (eid,))
+            assert row is not None
+            return row
+
+    def delete_calendar_event(self, event_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM calendar_events WHERE id = ?", (event_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # -- Notes & FTS5 Chunk Search -------------------------------------------
+    def save_note(self, *, course_code: str, title: str, content_md: str, tags: str = "") -> dict[str, Any]:
+        nid = _new_id("note")
+        ts = _now_iso()
+        cc = course_code.strip().upper()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO notes(id, course_code, title, content_md, tags, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (nid, cc, title.strip(), content_md.strip(), tags.strip(), ts, ts),
+            )
+            self._conn.execute(
+                "INSERT INTO chunks(source_type, source_id, course_code, title, locator, content, created_at) VALUES ('note', ?, ?, ?, 'Note', ?, ?)",
+                (nid, cc, title.strip(), content_md.strip(), ts),
+            )
+            self._conn.commit()
+            row = self._one("SELECT * FROM notes WHERE id = ?", (nid,))
+            assert row is not None
+            return row
+
+    def delete_note(self, note_id: str) -> bool:
+        with self._lock:
+            self._conn.execute("DELETE FROM chunks WHERE source_type = 'note' AND source_id = ?", (note_id,))
+            cur = self._conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def list_notes(self, course_code: str = "") -> list[dict[str, Any]]:
+        if course_code.strip():
+            return self._rows("SELECT * FROM notes WHERE UPPER(course_code) = UPPER(?) ORDER BY updated_at DESC", (course_code.strip(),))
+        return self._rows("SELECT * FROM notes ORDER BY updated_at DESC")
+
+    def index_chunk(self, *, source_type: str, source_id: str, course_code: str, title: str, locator: str, content: str) -> int:
+        ts = _now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO chunks(source_type, source_id, course_code, title, locator, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (source_type, source_id, course_code.strip().upper(), title.strip(), locator.strip(), content.strip(), ts),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def search_chunks(self, query: str, *, course_code: str = "", limit: int = 5) -> list[dict[str, Any]]:
+        fts_q = _sanitize_fts_query(query)
+        lim = max(1, min(15, int(limit)))
+        if not fts_q:
+            if course_code.strip():
+                return self._rows(
+                    "SELECT id, source_type, source_id, course_code, title, locator, content FROM chunks WHERE UPPER(course_code)=UPPER(?) LIMIT ?",
+                    (course_code.strip(), lim),
+                )
+            return self._rows("SELECT id, source_type, source_id, course_code, title, locator, content FROM chunks LIMIT ?", (lim,))
+
+        if course_code.strip():
+            return self._rows(
+                """
+                SELECT c.id, c.source_type, c.source_id, c.course_code, c.title, c.locator, c.content,
+                       bm25(chunks_fts) AS score
+                FROM chunks_fts
+                JOIN chunks c ON c.id = chunks_fts.rowid
+                WHERE chunks_fts MATCH ? AND UPPER(c.course_code) = UPPER(?)
+                ORDER BY score ASC
+                LIMIT ?
+                """,
+                (fts_q, course_code.strip(), lim),
+            )
+        return self._rows(
+            """
+            SELECT c.id, c.source_type, c.source_id, c.course_code, c.title, c.locator, c.content,
+                   bm25(chunks_fts) AS score
+            FROM chunks_fts
+            JOIN chunks c ON c.id = chunks_fts.rowid
+            WHERE chunks_fts MATCH ?
+            ORDER BY score ASC
+            LIMIT ?
+            """,
+            (fts_q, lim),
+        )
+
+    # -- Emails & Moodle Submissions (sandbox records) -----------------------
+    def list_emails(self, status: str = "") -> list[dict[str, Any]]:
+        if status.strip():
+            return self._rows("SELECT * FROM emails WHERE status = ? ORDER BY created_at DESC", (status.strip(),))
+        return self._rows("SELECT * FROM emails ORDER BY created_at DESC")
+
+    def record_email(self, *, recipient: str, subject: str, body: str, status: str = "sent") -> dict[str, Any]:
+        mid = _new_id("mail")
+        ts = _now_iso()
+        sent_at = ts if status == "sent" else ""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO emails(id, recipient, subject, body, status, sent_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (mid, recipient.strip(), subject.strip(), body.strip(), status, sent_at, ts),
+            )
+            self._conn.commit()
+            row = self._one("SELECT * FROM emails WHERE id = ?", (mid,))
+            assert row is not None
+            return row
+
+    def get_submission(self, course_code: str = "", filename: str = "") -> Optional[dict[str, Any]]:
+        if filename.strip():
+            row = self._one("SELECT * FROM submissions WHERE LOWER(filename) LIKE ?", (f"%{filename.strip().lower()}%",))
+            if row:
+                row["rubric"] = json.loads(row["rubric_json"] or "[]")
+                return row
+        if course_code.strip():
+            row = self._one("SELECT * FROM submissions WHERE UPPER(course_code) = UPPER(?) ORDER BY created_at DESC LIMIT 1", (course_code.strip(),))
+            if row:
+                row["rubric"] = json.loads(row["rubric_json"] or "[]")
+                return row
+        row = self._one("SELECT * FROM submissions ORDER BY created_at DESC LIMIT 1")
+        if row:
+            row["rubric"] = json.loads(row["rubric_json"] or "[]")
+        return row
+
+    def record_submission_upload(self, *, course_code: str, assignment_title: str, filename: str) -> dict[str, Any]:
+        ts = _now_iso()
+        with self._lock:
+            existing = self._one(
+                "SELECT * FROM submissions WHERE LOWER(filename) = LOWER(?) AND UPPER(course_code) = UPPER(?)",
+                (filename.strip(), course_code.strip()),
+            )
+            if existing:
+                sid = existing["id"]
+                self._conn.execute(
+                    "UPDATE submissions SET status = 'submitted_draft', submitted_at = ?, assignment_title = ? WHERE id = ?",
+                    (ts, assignment_title.strip() or existing["assignment_title"], sid),
+                )
+            else:
+                sid = _new_id("sub")
+                self._conn.execute(
+                    "INSERT INTO submissions(id, course_code, assignment_title, filename, file_size_kb, rubric_json, status, submitted_at, created_at) VALUES (?, ?, ?, ?, 1024, '[]', 'submitted_draft', ?, ?)",
+                    (sid, course_code.strip().upper(), assignment_title.strip(), filename.strip(), ts, ts),
+                )
+            self._conn.commit()
+            row = self._one("SELECT * FROM submissions WHERE id = ?", (sid,))
+            assert row is not None
+            return row
+
+    # -- Approvals & Audit Log -----------------------------------------------
+    def create_approval(
+        self,
+        *,
+        run_id: str,
+        tool_name: str,
+        badge_key: str,
+        risk_tier: str,
+        title: str,
+        summary: str,
+        args: dict[str, Any],
+        approve_label: str = "Approve",
+    ) -> dict[str, Any]:
+        aid = _new_id("apr")
+        ts = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO approvals(id, run_id, tool_name, badge_key, risk_tier, title, summary, args_json, approve_label, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (aid, run_id, tool_name, badge_key, risk_tier, title, summary, json.dumps(args, ensure_ascii=False), approve_label, ts),
+            )
+            self._conn.commit()
+        return self.get_approval(aid)  # type: ignore[return-value]
+
+    def get_approval(self, approval_id: str) -> Optional[dict[str, Any]]:
+        row = self._one("SELECT * FROM approvals WHERE id = ?", (approval_id,))
+        if row is not None:
+            row["args"] = json.loads(row["args_json"] or "{}")
+        return row
+
+    def list_approvals(self, status: str = "pending", limit: int = 30) -> list[dict[str, Any]]:
+        if status:
+            rows = self._rows(
+                "SELECT * FROM approvals WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+                (status, limit),
+            )
+        else:
+            rows = self._rows("SELECT * FROM approvals ORDER BY created_at DESC LIMIT ?", (limit,))
+        for r in rows:
+            r["args"] = json.loads(r["args_json"] or "{}")
+        return rows
+
+    def resolve_approval(self, approval_id: str, *, status: str, resolution_summary: str = "") -> Optional[dict[str, Any]]:
+        ts = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE approvals SET status = ?, resolution_summary = ?, resolved_at = ? WHERE id = ?",
+                (status, resolution_summary, ts, approval_id),
+            )
+            self._conn.commit()
+        return self.get_approval(approval_id)
+
+    def add_audit(
+        self,
+        *,
+        run_id: str,
+        tool_name: str,
+        risk_tier: str,
+        status: str,
+        args: dict[str, Any],
+        result: dict[str, Any],
+        undo_data: Optional[dict[str, Any]] = None,
+        approval_id: str = "",
+        duration_ms: int = 0,
+    ) -> str:
+        lid = _new_id("aud")
+        ts = _now_iso()
+        undo_json = json.dumps(undo_data, ensure_ascii=False) if undo_data else ""
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO audit_log(id, run_id, approval_id, tool_name, risk_tier, status, args_json, result_json, undo_json, undone, duration_ms, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                (
+                    lid,
+                    run_id,
+                    approval_id,
+                    tool_name,
+                    risk_tier,
+                    status,
+                    json.dumps(args, ensure_ascii=False),
+                    json.dumps(result, ensure_ascii=False),
+                    undo_json,
+                    int(duration_ms),
+                    ts,
+                ),
+            )
+            self._conn.commit()
+        return lid
+
+    def get_audit(self, audit_id: str) -> Optional[dict[str, Any]]:
+        row = self._one("SELECT * FROM audit_log WHERE id = ?", (audit_id,))
+        if row is not None:
+            row["args"] = json.loads(row["args_json"] or "{}")
+            row["result"] = json.loads(row["result_json"] or "{}")
+            row["undo_data"] = json.loads(row["undo_json"]) if row["undo_json"] else None
+        return row
+
+    def list_audit(self, limit: int = 40) -> list[dict[str, Any]]:
+        rows = self._rows("SELECT * FROM audit_log ORDER BY created_at DESC LIMIT ?", (limit,))
+        for r in rows:
+            r["args"] = json.loads(r["args_json"] or "{}")
+            r["result"] = json.loads(r["result_json"] or "{}")
+            r["undo_data"] = json.loads(r["undo_json"]) if r["undo_json"] else None
+        return rows
+
+    def mark_audit_undone(self, audit_id: str) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE audit_log SET undone = 1 WHERE id = ?", (audit_id,))
+            self._conn.commit()
+
+    # -- Chat History & Preferences ------------------------------------------
+    def add_message(self, *, role: str, content: str, run_id: str = "", meta: Optional[dict[str, Any]] = None) -> int:
+        ts = _now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO messages(run_id, role, content, meta_json, created_at) VALUES (?, ?, ?, ?, ?)",
+                (run_id, role, content, json.dumps(meta or {}, ensure_ascii=False), ts),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def list_messages(self, limit: int = 30) -> list[dict[str, Any]]:
+        rows = self._rows("SELECT * FROM messages ORDER BY id DESC LIMIT ?", (limit,))
+        rows.reverse()
+        for r in rows:
+            r["meta"] = json.loads(r["meta_json"] or "{}")
+        return rows
+
+    def clear_messages(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM messages")
+            self._conn.commit()
+
+    def set_pref(self, key: str, value: Any) -> None:
+        ts = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO preferences(key, value_json, updated_at) VALUES (?, ?, ?)",
+                (key, json.dumps(value, ensure_ascii=False), ts),
+            )
+            self._conn.commit()
+
+    def get_pref(self, key: str, default: Any = None) -> Any:
+        row = self._one("SELECT value_json FROM preferences WHERE key = ?", (key,))
+        if row is None:
+            return default
+        return json.loads(row["value_json"])
+
+    # -- Recorded Lectures & Flashcards --------------------------------------
+    def _hydrate_lecture(self, row: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        if row is None:
+            return None
+        row["signals"] = json.loads(row.get("signals_json") or "[]")
+        row["bookmarks"] = json.loads(row.get("bookmarks_json") or "[]")
+        return row
+
+    def create_lecture(self, *, course_code: str, title: str, audio_source: str = "mic") -> dict[str, Any]:
+        lid = _new_id("lec")
+        ts = _now_iso()
+        cc = (course_code or "GEN").strip().upper()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO lectures(id, course_code, title, started_at, ended_at, transcript_md, summary_md, audio_source, duration_s, chunk_count, signals_json, bookmarks_json, md_path)
+                VALUES (?, ?, ?, ?, '', '', '', ?, 0, 0, '[]', '[]', '')
+                """,
+                (lid, cc, title.strip(), ts, audio_source),
+            )
+            self._conn.commit()
+        return self.get_lecture(lid)  # type: ignore[return-value]
+
+    def update_lecture_progress(
+        self,
+        lecture_id: str,
+        *,
+        transcript_md: str,
+        chunk_count: int,
+        signals: list[dict[str, Any]],
+        bookmarks: list[dict[str, Any]],
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE lectures
+                SET transcript_md = ?, chunk_count = ?, signals_json = ?, bookmarks_json = ?
+                WHERE id = ?
+                """,
+                (
+                    transcript_md,
+                    int(chunk_count),
+                    json.dumps(signals, ensure_ascii=False),
+                    json.dumps(bookmarks, ensure_ascii=False),
+                    lecture_id,
+                ),
+            )
+            self._conn.commit()
+
+    def finish_lecture(
+        self,
+        lecture_id: str,
+        *,
+        duration_s: int,
+        transcript_md: str,
+        chunk_count: int,
+        signals: list[dict[str, Any]],
+        bookmarks: list[dict[str, Any]],
+        md_path: str = "",
+        summary_md: str = "",
+    ) -> Optional[dict[str, Any]]:
+        ts = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE lectures
+                SET ended_at = ?, duration_s = ?, transcript_md = ?, chunk_count = ?,
+                    signals_json = ?, bookmarks_json = ?, md_path = ?,
+                    summary_md = CASE WHEN ? != '' THEN ? ELSE summary_md END
+                WHERE id = ?
+                """,
+                (
+                    ts,
+                    int(duration_s),
+                    transcript_md,
+                    int(chunk_count),
+                    json.dumps(signals, ensure_ascii=False),
+                    json.dumps(bookmarks, ensure_ascii=False),
+                    md_path,
+                    summary_md,
+                    summary_md,
+                    lecture_id,
+                ),
+            )
+            self._conn.commit()
+        return self.get_lecture(lecture_id)
+
+    def get_lecture(self, lecture_id: str) -> Optional[dict[str, Any]]:
+        return self._hydrate_lecture(self._one("SELECT * FROM lectures WHERE id = ?", (lecture_id,)))
+
+    def list_lectures(self, course_code: str = "", limit: int = 15) -> list[dict[str, Any]]:
+        lim = max(1, min(50, int(limit)))
+        if course_code.strip():
+            rows = self._rows(
+                "SELECT * FROM lectures WHERE UPPER(course_code) = UPPER(?) ORDER BY started_at DESC LIMIT ?",
+                (course_code.strip(), lim),
+            )
+        else:
+            rows = self._rows("SELECT * FROM lectures ORDER BY started_at DESC LIMIT ?", (lim,))
+        return [self._hydrate_lecture(r) for r in rows if r is not None]  # type: ignore[misc]
+
+    def delete_lecture(self, lecture_id: str) -> bool:
+        with self._lock:
+            self._conn.execute("DELETE FROM chunks WHERE source_type = 'lecture' AND source_id = ?", (lecture_id,))
+            cur = self._conn.execute("DELETE FROM lectures WHERE id = ?", (lecture_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def save_flashcards(
+        self,
+        *,
+        course_code: str,
+        deck_title: str,
+        cards: list[dict[str, str]],
+        lecture_id: str = "",
+        csv_path: str = "",
+    ) -> list[dict[str, Any]]:
+        ts = _now_iso()
+        cc = (course_code or "GEN").strip().upper()
+        saved: list[dict[str, Any]] = []
+        with self._lock:
+            for c in cards:
+                fid = _new_id("fc")
+                self._conn.execute(
+                    """
+                    INSERT INTO flashcards(id, course_code, lecture_id, deck_title, front, back, tag, csv_path, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (fid, cc, lecture_id, deck_title.strip(), c["front"], c["back"], c.get("tag", ""), csv_path, ts),
+                )
+                saved.append({
+                    "id": fid,
+                    "course_code": cc,
+                    "lecture_id": lecture_id,
+                    "deck_title": deck_title.strip(),
+                    "front": c["front"],
+                    "back": c["back"],
+                    "tag": c.get("tag", ""),
+                    "csv_path": csv_path,
+                    "created_at": ts,
+                })
+            self._conn.commit()
+        return saved
+
+    def list_flashcards(self, course_code: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        lim = max(1, min(200, int(limit)))
+        if course_code.strip():
+            return self._rows(
+                "SELECT * FROM flashcards WHERE UPPER(course_code) = UPPER(?) ORDER BY created_at DESC LIMIT ?",
+                (course_code.strip(), lim),
+            )
+        return self._rows("SELECT * FROM flashcards ORDER BY created_at DESC LIMIT ?", (lim,))
+
+    def delete_flashcards(self, card_ids: list[str]) -> int:
+        if not card_ids:
+            return 0
+        placeholders = ",".join("?" for _ in card_ids)
+        with self._lock:
+            cur = self._conn.execute(f"DELETE FROM flashcards WHERE id IN ({placeholders})", tuple(card_ids))
+            self._conn.commit()
+            return int(cur.rowcount)

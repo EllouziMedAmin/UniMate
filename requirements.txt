@@ -1,0 +1,13 @@
+PySide6>=6.7
+google-genai>=1.0
+openai>=1.40
+python-dotenv>=1.0
+pydantic>=2.7
+numpy>=1.24
+sherpa-onnx>=1.10
+sounddevice>=0.4.6
+PyAudioWPatch>=0.2.12; sys_platform == "win32"
+huggingface-hub>=0.24
+requests>=2.31
+beautifulsoup4>=4.12
+pymupdf>=1.24

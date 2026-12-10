@@ -1,8 +1,9 @@
-"""Launch the standalone UniMate 2D animated desktop mascot draft."""
+"""Launch UniMate."""
 
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import signal
 import sys
@@ -22,15 +23,24 @@ if sys.platform == "win32":
 from PySide6.QtCore import QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+from core.runtime import create_runtime  # noqa: E402
 from ui.companion_window import APP_NAME, MascotWindow  # noqa: E402
 
 
 def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    runtime = create_runtime(enable_background_services=True)
+
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setQuitOnLastWindowClosed(False)
+    app.aboutToQuit.connect(runtime.shutdown)
 
-    win = MascotWindow(initial_size=112)
+    win = MascotWindow(initial_size=112, runtime=runtime)
     signal.signal(signal.SIGINT, lambda *_: win.quit_app())
     sig_keepalive = QTimer(win, interval=250, timeout=lambda: None)
     sig_keepalive.start()
@@ -38,10 +48,10 @@ def main() -> int:
     win.show()
     win.raise_()
     win.show_bubble(
-        "HELLO",
-        "Hey! I'm UniMate, your study mascot.",
-        "Hover me for quick actions, click to open the Studio, or press ▶ to watch the demo flow.",
-        auto_hide_ms=6500,
+        "",
+        APP_NAME,
+        "Press Ctrl+Alt+U and talk, or click me to type.",
+        auto_hide_ms=4500,
     )
     return app.exec()
 
