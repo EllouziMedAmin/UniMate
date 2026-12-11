@@ -174,14 +174,14 @@ def test_tool_schemas_and_gemini_compat() -> None:
     with tempfile.TemporaryDirectory() as td:
         rt = create_runtime(_tmp_cfg(Path(td)), provider=_ScriptedStubProvider([]))
         reg = rt.registry
-        assert len(reg.names()) == 25, f"Expected 25 tools, got {len(reg.names())}: {reg.names()}"
-        assert len(reg.openai_tools()) == 25
+        assert len(reg.names()) == 44, f"Expected 44 tools, got {len(reg.names())}: {reg.names()}"
+        assert len(reg.openai_tools()) == 44
 
         decls = [
             types.FunctionDeclaration(name=s.name, description=s.description, parameters_json_schema=s.parameters)
             for s in reg.list_specs()
         ]
-        assert len(decls) == 25
+        assert len(decls) == 44
 
         sub_spec = reg.get("moodle_submit_draft")
         assert sub_spec is not None
@@ -308,7 +308,11 @@ def test_qt_minimal_ui_lifecycle(preview_out: Path | None = None) -> None:
         for w in (win, win.dock, win.bubble, win.drawer):
             w.setAttribute(Qt.WA_DontShowOnScreen, True)
 
-        assert list(win.drawer.tabs.keys()) == ["chat", "settings"]
+        assert list(win.drawer.tabs.keys()) == ["chat", "today", "settings"]
+        win.drawer.select_tab("today")  # renders the Today page from the real (empty) runtime
+        assert win.drawer.stack.currentWidget() is win.drawer.today_page
+        win.drawer.select_tab("settings")
+        assert win.drawer.stack.currentIndex() == 2
 
         if preview_out is not None:
             win.drawer.show()

@@ -43,6 +43,7 @@ from core.lecture import format_mmss
 from .mascot_canvas import MascotCanvas
 from .qt_bridge import QtEventBridge
 from .states import MascotState, THEMES, TOOL_BADGES
+from .today_panel import TodayPage
 
 if TYPE_CHECKING:
     from core.runtime import AgentRuntime
@@ -426,7 +427,7 @@ class _CompanionDrawer(QWidget):
         tl.setContentsMargins(3, 3, 3, 3)
         tl.setSpacing(3)
         self.tabs: dict[str, QPushButton] = {}
-        for key, label in (("chat", "Chat"), ("settings", "Settings")):
+        for key, label in (("chat", "Chat"), ("today", "Today"), ("settings", "Settings")):
             b = QPushButton(label, objectName="tabBtn")
             b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
@@ -461,6 +462,8 @@ class _CompanionDrawer(QWidget):
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_chat_page())
+        self.today_page = TodayPage(lambda: self.ctrl.runtime)
+        self.stack.addWidget(self.today_page)
         self.stack.addWidget(self._build_settings_page())
         root.addWidget(self.stack, 1)
 
@@ -881,7 +884,9 @@ class _CompanionDrawer(QWidget):
         )
 
     def select_tab(self, key: str):
-        self.stack.setCurrentIndex(0 if key == "chat" else 1)
+        self.stack.setCurrentIndex({"chat": 0, "today": 1}.get(key, 2))
+        if key == "today":
+            self.today_page.refresh()
         for k, b in self.tabs.items():
             b.blockSignals(True)
             b.setChecked(k == key)
@@ -985,6 +990,8 @@ class MascotWindow(QWidget):
         m.addAction("Talk (Ctrl+Alt+U)", self.toggle_voice_ask)
         m.addAction("Lecture notes (Ctrl+Alt+L)", self.toggle_listening)
         m.addAction("Settings", self.open_settings)
+        m.addAction("Today", lambda: self._open_drawer_tab("today"))
+        m.addAction("Check Moodle now", lambda: self.runtime and self.runtime.check_proactive_now_async())
         m.addSeparator()
         m.addAction("Quit", self.quit_app)
         self.tray.setContextMenu(m)
@@ -1003,7 +1010,9 @@ class MascotWindow(QWidget):
 
     # -- Bubble actions ------------------------------------------------------
     def _on_bubble_accept(self, kind: str, action_id: str, meta: dict[str, Any]):
-        if kind == "lecture_prompt" and self.runtime is not None:
+        if kind.startswith("proactive_") and self.runtime is not None:
+            self.runtime.proactive_accept_async(kind[len("proactive_"):], action_id)
+        elif kind == "lecture_prompt" and self.runtime is not None:
             self.runtime.accept_lecture_prompt(
                 action_id,
                 course_code=str(meta.get("course_code", "")),
@@ -1013,6 +1022,10 @@ class MascotWindow(QWidget):
             self.approve_action(action_id)
 
     def _on_bubble_reject(self, kind: str, action_id: str, _meta: dict[str, Any]):
+        if kind.startswith("proactive_"):
+            if self.runtime is not None:
+                self.runtime.proactive_reject(kind[len("proactive_"):], action_id)
+            return
         if kind == "lecture_prompt" and self.runtime is not None:
             self.runtime.dismiss_lecture_prompt(action_id)
         else:
@@ -1163,6 +1176,30 @@ class MascotWindow(QWidget):
                 action_kind="approval",
                 approve_label=str(p.get("approve_label", "Approve")),
             )
+
+        elif et == EventType.MEMORY_UPDATED:
+            if self.drawer.isVisible() and self.drawer.stack.currentWidget() is self.drawer.today_page:
+                self.drawer.today_page.refresh()
+                if p.get("status"):
+                    self.drawer.today_page.set_status(str(p["status"]))
+
+        elif et == EventType.PROACTIVE_ALERT:
+            if self.drawer.isVisible() and self.drawer.stack.currentWidget() is self.drawer.today_page:
+                self.drawer.today_page.refresh()
+            tag, title, body = str(p.get("tag", "")), str(p.get("title", "")), str(p.get("body", ""))
+            kind = str(p.get("kind") or "info")
+            aid = str(p.get("action_id", "")) if kind in ("undo", "plan") else ""
+            labels = {"undo": ("Undo", "Keep"), "plan": ("Add plan", "Skip")}.get(kind, ("OK", "Close"))
+            self.show_bubble(
+                tag, title, body,
+                auto_hide_ms=0 if aid else (20000 if tag in ("TODAY", "WEEK") else 12000),
+                action_id=aid,
+                action_kind=f"proactive_{kind}",
+                approve_label=labels[0],
+                reject_label=labels[1],
+            )
+            if self.tray is not None and self.tray.supportsMessages():
+                self.tray.showMessage(f"{APP_NAME}: {title}", body, QSystemTrayIcon.Information, 10000)
 
         elif et == EventType.RUN_ERROR:
             self.drawer.add_chat_message("assistant", f"Error: {p.get('error', 'Something went wrong.')}")

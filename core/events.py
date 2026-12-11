@@ -37,6 +37,7 @@ class EventType(str, Enum):
     VOICE_STATE = "voice_state"
     MODEL_SWITCHED = "model_switched"
     MOODLE_STATUS = "moodle_status"
+    PROACTIVE_ALERT = "proactive_alert"
 
 
 @dataclass(frozen=True)

@@ -33,6 +33,8 @@ class ToolResult:
 ToolHandler = Callable[[dict[str, Any]], ToolResult]
 UndoHandler = Callable[[dict[str, Any]], str]
 PreviewBuilder = Callable[[dict[str, Any]], tuple[str, str, str]]
+# Returns None to allow the call, or a reason string to refuse it before any execution or approval card.
+PreCheck = Callable[[dict[str, Any]], Optional[str]]
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,7 @@ class ToolSpec:
     handler: ToolHandler
     undo_handler: Optional[UndoHandler] = None
     preview_builder: Optional[PreviewBuilder] = None
+    precheck: Optional[PreCheck] = None
 
     def validate_and_clean(self, raw_args: Optional[dict[str, Any]]) -> tuple[dict[str, Any], Optional[str]]:
         if raw_args is None:

@@ -111,6 +111,9 @@ class UniMateConfig:
     moodle_username: str = ""
     moodle_token: str = ""
     moodle_service: str = "moodle_mobile_app"
+    moodle_send_self_only: bool = True
+    watch_enabled: bool = True
+    watch_interval_min: int = 30
     tool_tier_overrides: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -206,5 +209,8 @@ def load_config(root_dir: Path | str | None = None, *, db_path: Path | str | Non
         moodle_username=(os.environ.get("MOODLE_USERNAME") or "").strip(),
         moodle_token=(os.environ.get("MOODLE_TOKEN") or "").strip(),
         moodle_service=(os.environ.get("MOODLE_SERVICE") or "moodle_mobile_app").strip(),
+        moodle_send_self_only=_env_bool("UNIMATE_MOODLE_SEND_SELF_ONLY", True),
+        watch_enabled=_env_bool("UNIMATE_WATCH_ENABLED", True),
+        watch_interval_min=_env_int("UNIMATE_WATCH_INTERVAL_MIN", 30, low=5, high=720),
         tool_tier_overrides=overrides,
     )
