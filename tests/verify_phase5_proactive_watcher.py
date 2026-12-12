@@ -321,7 +321,7 @@ def test_tools_registered() -> None:
         r = specs["preference_set"].handler({"key": "study_end", "value": "21:30"})
         assert r.ok and r.data["new"] == "21:30"
         specs["preference_set"].undo_handler(r.undo_data)
-        assert specs["preferences_list"].handler({}).data["preferences"]["study_end"] == "22:00"
+        assert specs["preferences_list"].handler({}).data["preferences"]["study_end"] == "19:00"
         assert not specs["timetable_import"].handler({"file_path": "D:/nope/missing.ics"}).ok
     finally:
         mem.close()

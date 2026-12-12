@@ -25,7 +25,7 @@ HORIZON_DAYS = 14
 
 DEFAULT_PREFS: dict[str, Any] = {
     "study_start": "09:00",      # earliest study block
-    "study_end": "22:00",        # no study blocks ending after this
+    "study_end": "19:00",        # no study blocks ending after this
     "max_hours_per_day": 3,      # total planned study per day
     "block_minutes": 60,
     "weekend_study": True,
@@ -53,8 +53,13 @@ def _hm(s: str) -> int:
 
 
 def get_prefs(memory: MemoryStore) -> dict[str, Any]:
+    from . import profile  # study window & block length live in the student profile
+
     p = dict(DEFAULT_PREFS)
     p.update({k: v for k, v in (memory.get_pref(PREF_PREFS, {}) or {}).items() if k in DEFAULT_PREFS})
+    prof = profile.get_profile(memory)
+    for pkey, key in profile.PLANNER_KEYS.items():
+        p[key] = prof[pkey]
     return p
 
 
@@ -76,8 +81,14 @@ def set_pref_value(memory: MemoryStore, key: str, value: Any) -> tuple[Any, Any]
     elif key == "muted_courses":
         items = value if isinstance(value, list) else re.split(r"[,\s]+", str(value))
         value = sorted({str(x).strip().upper() for x in items if str(x).strip()})
-    stored = dict(memory.get_pref(PREF_PREFS, {}) or {})
     old = get_prefs(memory)[key]
+    from . import profile
+
+    pkey = next((pk for pk, k in profile.PLANNER_KEYS.items() if k == key), None)
+    if pkey:
+        profile.update_profile(memory, **{pkey: value})
+        return old, value
+    stored = dict(memory.get_pref(PREF_PREFS, {}) or {})
     stored[key] = value
     memory.set_pref(PREF_PREFS, stored)
     return old, value

@@ -26,10 +26,12 @@ from .llm import LLMProvider, build_llm_provider
 from .memory import MemoryStore
 from .moodle import MoodleService
 from .policy import ExecutionOutcome, PolicyEngine
+from .profile import PREF_GRAB, PREF_GTCRN, get_flag
 from .scheduler import LectureReminderScheduler
 from .speech import ParakeetEngine
 from . import planner
 from .tools import RiskTier, ToolRegistry
+from .voice_commands import EloquentCpuPipeline, capture_selection_detail, format_voice_prompt
 from .watcher import ProactiveWatcher
 
 log = logging.getLogger(__name__)
@@ -68,6 +70,10 @@ class AgentRuntime:
         self.hotkeys = hotkeys
         self._sleeping = False
         self.hotkey_status: dict[str, bool] = {}
+        # CPU-only voice commands: optional GTCRN denoise before Parakeet (SPEC-04)
+        self.voice = EloquentCpuPipeline(speech, root_dir=Path(config.root_dir),
+                                         enabled=lambda: get_flag(memory, PREF_GTCRN, True))
+        lecture_mgr.voice_audio_filter = self.voice.denoise
 
         self.agent = AgentLoop(
             config=config,
@@ -210,7 +216,27 @@ class AgentRuntime:
             return
         if self._sleeping:
             self._sleeping = False
-        started = self.lecture_mgr.start_voice_command(on_transcript=lambda txt: self.submit_prompt(txt))
+        grab: dict[str, str] = {"text": ""}
+        grab_thread: Optional[threading.Thread] = None
+        if get_flag(self.memory, PREF_GRAB, True):
+            # Grab the highlighted text in parallel so the mic starts at once ("" if nothing selected).
+            def _grab() -> None:
+                text, _reason, _title = capture_selection_detail()
+                grab["text"] = text
+                if text and self.lecture_mgr.is_voice_active:
+                    self.bus.publish(EventType.VOICE_STATE, active=True, ready=self.speech.is_loaded, status="",
+                                     transcript="", note=f"Using the text you selected ({len(text)} characters).")
+
+            grab_thread = threading.Thread(target=_grab, name="unimate-grab-selection", daemon=True)
+
+        def _on_transcript(txt: str) -> None:
+            if grab_thread is not None:
+                grab_thread.join(timeout=3.0)
+            self.submit_prompt(format_voice_prompt(txt, grab["text"]))
+
+        started = self.lecture_mgr.start_voice_command(on_transcript=_on_transcript)
+        if started and grab_thread is not None:
+            grab_thread.start()
         if not started and self.lecture_mgr.is_recording:
             self.bus.publish(
                 EventType.BUBBLE_NOTICE,

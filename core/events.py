@@ -38,6 +38,12 @@ class EventType(str, Enum):
     MODEL_SWITCHED = "model_switched"
     MOODLE_STATUS = "moodle_status"
     PROACTIVE_ALERT = "proactive_alert"
+    # Day-1 shared contract (PRD/MVP plans/README.md): emitted by Tracks A/B, rendered by Track D UI.
+    TOKEN_DELTA = "token_delta"            # run_id, text
+    STEP_PROGRESS = "step_progress"        # run_id, node, label, iter
+    RUBRIC_UPDATED = "rubric_updated"      # assign_id, rubric
+    ARTIFACT_UPDATED = "artifact_updated"  # assign_id, rel_path, sha256, status
+    POLICY_ADVISORY = "policy_advisory"    # run_id, assign_id, warning
 
 
 @dataclass(frozen=True)

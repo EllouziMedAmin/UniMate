@@ -308,11 +308,13 @@ def test_qt_minimal_ui_lifecycle(preview_out: Path | None = None) -> None:
         for w in (win, win.dock, win.bubble, win.drawer):
             w.setAttribute(Qt.WA_DontShowOnScreen, True)
 
-        assert list(win.drawer.tabs.keys()) == ["chat", "today", "settings"]
-        win.drawer.select_tab("today")  # renders the Today page from the real (empty) runtime
-        assert win.drawer.stack.currentWidget() is win.drawer.today_page
+        assert list(win.drawer.tabs.keys()) == ["chat", "dashboard", "assignments", "settings"]
+        win.drawer.select_tab("dashboard")  # renders the Dashboard from the real (empty) runtime
+        assert win.drawer.stack.currentWidget() is win.drawer.dashboard_page
+        win.drawer.select_tab("assignments")
+        assert win.drawer.stack.currentWidget() is win.drawer.assignments_page
         win.drawer.select_tab("settings")
-        assert win.drawer.stack.currentIndex() == 2
+        assert win.drawer.stack.currentIndex() == 3
 
         if preview_out is not None:
             win.drawer.show()

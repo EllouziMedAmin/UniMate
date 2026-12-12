@@ -138,6 +138,7 @@ class ParakeetEngine:
         with self._load_lock:
             if self.is_loaded:
                 return
+            os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")  # CPU only, even on machines with a GPU
             os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
             os.environ.setdefault("KMP_BLOCKTIME", "0")
             import sherpa_onnx  # type: ignore[import-untyped]

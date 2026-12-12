@@ -8,6 +8,7 @@ from typing import Any
 
 from core.memory import MemoryStore
 from core.tools import RiskTier, ToolResult, ToolSpec
+from core.profile import get_profile
 
 
 def _parse_hhmm(dt_str: str) -> tuple[str, int] | None:
@@ -49,8 +50,9 @@ def build_workspace_tools(memory: MemoryStore) -> list[ToolSpec]:
 
         slots: list[dict[str, Any]] = []
         today = datetime.now().date()
-        work_start = 9 * 60
-        work_end = 19 * 60
+        prof = get_profile(memory)  # student's study window (default 09:00-19:00)
+        work_start = int(prof["study_window_start"][:2]) * 60 + int(prof["study_window_start"][3:5])
+        work_end = int(prof["study_window_end"][:2]) * 60 + int(prof["study_window_end"][3:5])
         for offset in range(days):
             d = today + timedelta(days=offset)
             day_str = d.isoformat()

@@ -106,3 +106,45 @@ def format_weekly(w: dict[str, Any]) -> str:
     if w["this_week_updates"]:
         lines.append(f"This week: {len(w['this_week_updates'])} update(s), e.g. {w['this_week_updates'][-1]}")
     return "\n".join(lines)
+
+
+# -- Dashboard helpers (SPEC-04 HP-4) ------------------------------------------------
+
+BRIEF_PREFIX = "daily_briefing_"
+URGENCY = (("<24h", "Due in 24 hours", 24), ("<72h", "Due in 3 days", 72), (">3d", "Later", None))
+
+
+def daily_briefing(memory: MemoryStore, *, now: Optional[datetime] = None, refresh: bool = False) -> dict[str, Any]:
+    """Today's briefing, cached in ``preferences.daily_briefing_<YYYY-MM-DD>``.
+
+    Built from local data only (no LLM call), so switching tabs costs nothing; pass refresh=True
+    after a Moodle sync or calendar change to rebuild it.
+    """
+    now = now or datetime.now()
+    key = BRIEF_PREFIX + now.strftime("%Y-%m-%d")
+    cached = memory.get_pref(key)
+    if cached and not refresh:
+        return cached
+    brief = {"generated_at": now.strftime("%Y-%m-%d %H:%M"), "summary_md": format_agenda(today_agenda(memory, now=now))}
+    memory.set_pref(key, brief)
+    return brief
+
+
+def urgency_buckets(memory: MemoryStore, *, now: Optional[datetime] = None, horizon_days: int = 14) -> dict[str, list[dict[str, Any]]]:
+    """Open deadlines from now to ``horizon_days`` ahead, grouped "<24h" / "<72h" / ">3d"."""
+    now = now or datetime.now()
+    out: dict[str, list[dict[str, Any]]] = {k: [] for k, _, _ in URGENCY}
+    for d in _deadlines_due(memory, now, now + timedelta(days=horizon_days)):
+        hours = (d["_due"] - now).total_seconds() / 3600
+        key = next(k for k, _, lim in URGENCY if lim is None or hours < lim)
+        out[key].append({**d, "hours_left": round(hours, 1)})
+    return out
+
+
+def unplanned_soon(memory: MemoryStore, *, now: Optional[datetime] = None, days: int = 5) -> list[dict[str, Any]]:
+    """Deadlines due within ``days`` that have no UniMate study block yet (the dashboard nudge)."""
+    from .planner import is_muted, planned_hours
+
+    now = now or datetime.now()
+    return [d for d in _deadlines_due(memory, now + timedelta(hours=12), now + timedelta(days=days))
+            if not is_muted(memory, d["course_code"]) and planned_hours(memory, d["id"], after=now) < 0.01]

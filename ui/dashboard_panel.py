@@ -1,4 +1,6 @@
-"""The "Today" tab of the companion drawer: agenda, deadlines, updates, week view, timetable & preferences.
+"""The Dashboard ("Today") tab (SPEC-04 HP-4): cached daily briefing, urgency-grouped deadlines with
+Start Work / Schedule Block, study-block nudges, today, Moodle updates, next 7 days, course pulse,
+the weekly timetable and planning/alert preferences.
 
 Reads local data directly (fast SQLite) and sends slow work (Moodle check, image import, planning)
 to the runtime's background helpers. Styled by the drawer's GLASS_STYLE object names.
@@ -27,7 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from core import planner
-from core.briefing import PREF_RECENT, _kind
+from core.briefing import PREF_RECENT, URGENCY, _kind, daily_briefing, unplanned_soon, urgency_buckets
 from core.timetable import DAYS, Timetable, make_slot
 from core.watcher import PREF_ACTIONS
 
@@ -63,10 +65,14 @@ def _label(text: str, name: str = "", *, wrap: bool = True) -> QLabel:
     return lb
 
 
-class TodayPage(QWidget):
-    def __init__(self, get_runtime: Callable[[], Optional["AgentRuntime"]]):
+class DashboardPage(QWidget):
+    def __init__(self, get_runtime: Callable[[], Optional["AgentRuntime"]], *,
+                 on_start_work: Optional[Callable[[dict[str, Any]], None]] = None,
+                 on_open_settings: Optional[Callable[[], None]] = None):
         super().__init__()
         self._rt = get_runtime
+        self._on_start_work = on_start_work
+        self._on_open_settings = on_open_settings
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 2, 0, 0)
         outer.setSpacing(6)
@@ -120,7 +126,8 @@ class TodayPage(QWidget):
         (layout or self.dyn).addWidget(QLabel(title, objectName="section"))
 
     def _row(self, left: str, text: str, *, badge: tuple[str, str] = ("", ""), sub: str = "",
-             buttons: tuple[QPushButton, ...] = (), dim: bool = False, layout: Optional[QVBoxLayout] = None) -> None:
+             buttons: tuple[QPushButton, ...] = (), dim: bool = False, layout: Optional[QVBoxLayout] = None,
+             buttons_below: bool = False) -> None:
         card = QFrame(objectName="card")
         hl = QHBoxLayout(card)
         hl.setContentsMargins(9, 6, 7, 6)
@@ -147,12 +154,21 @@ class TodayPage(QWidget):
             sl.setMinimumWidth(0)
             col.addWidget(sl)
         hl.addLayout(col, 1)
-        for b in buttons:
-            hl.addWidget(b, 0, Qt.AlignVCenter)
+        if buttons_below and buttons:
+            br = QHBoxLayout()
+            br.setSpacing(4)
+            for b in buttons:
+                br.addWidget(b)
+            br.addStretch(1)
+            col.addSpacing(3)
+            col.addLayout(br)
+        else:
+            for b in buttons:
+                hl.addWidget(b, 0, Qt.AlignVCenter)
         (layout or self.dyn).addWidget(card)
 
     # -- refresh -----------------------------------------------------------------
-    def refresh(self) -> None:
+    def refresh(self, *, rebuild_brief: bool = False) -> None:
         mem = self.memory
         _clear(self.dyn)
         now = datetime.now()
@@ -160,13 +176,105 @@ class TodayPage(QWidget):
         if mem is None:
             self.dyn.addWidget(_label("Not available in this mode.", "muted"))
             return
-        self._fill_pending_plan(mem)
-        self._fill_today(mem, now)
-        self._fill_due(mem, now)
-        self._fill_updates(mem, now)
-        self._fill_week(mem, now)
+        if not mem.list_courses() and not mem.list_deadlines() and not Timetable(mem).slots():
+            self._fill_empty()
+        else:
+            self._fill_brief(mem, now, rebuild_brief)
+            self._fill_pending_plan(mem)
+            self._fill_nudge(mem, now)
+            self._fill_deadlines(mem, now)
+            self._fill_today(mem, now)
+            self._fill_updates(mem, now)
+            self._fill_week(mem, now)
+            self._fill_pulse(mem, now)
         self._fill_timetable(mem)
         self._load_prefs(mem)
+
+    def _fill_empty(self) -> None:
+        card = QFrame(objectName="card")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(12, 14, 12, 14)
+        cl.setSpacing(8)
+        msg = _label("No synced courses yet.\nConnect Moodle in Settings to sync courses & deadlines,\nor add your classes to the timetable below.")
+        msg.setAlignment(Qt.AlignCenter)
+        cl.addWidget(msg)
+        if self._on_open_settings is not None:
+            row = QHBoxLayout()
+            row.addStretch(1)
+            row.addWidget(_btn("Open Settings", self._on_open_settings, primary=True))
+            row.addStretch(1)
+            cl.addLayout(row)
+        self.dyn.addWidget(card)
+
+    def _fill_brief(self, mem, now: datetime, rebuild: bool) -> None:
+        brief = daily_briefing(mem, now=now, refresh=rebuild)
+        self._section("DAILY BRIEFING")
+        card = QFrame(objectName="card")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(10, 8, 10, 8)
+        cl.setSpacing(3)
+        cl.addWidget(_label(brief.get("summary_md", "")))
+        cl.addWidget(_label(f"Updated {brief.get('generated_at', '')[-5:]}", "muted"))
+        self.dyn.addWidget(card)
+
+    def _fill_nudge(self, mem, now: datetime) -> None:
+        for d in unplanned_soon(mem, now=now)[:3]:
+            days = max(0.0, (d["_due"] - now).total_seconds() / 86400)
+            self._row("", f"No study time planned for {d['course_code'].split(' ')[0]} {d['title']}",
+                      badge=("NUDGE", "badgeWarn"), sub=f"Due in {days:.0f} day(s), {d['due_at'][5:]}",
+                      buttons=(_btn("Schedule Block", lambda d=d: self._schedule(d)),), buttons_below=True)
+
+    def _fill_deadlines(self, mem, now: datetime) -> None:
+        buckets = urgency_buckets(mem, now=now)
+        self._section("DEADLINES")
+        if not any(buckets.values()):
+            self._row("", "Nothing due in the next 14 days.", dim=True)
+            return
+        for key, title, _lim in URGENCY:
+            rows = buckets[key]
+            if not rows:
+                continue
+            tone = {"<24h": "badgeErr", "<72h": "badgeWarn"}.get(key, "badge")
+            self.dyn.addWidget(_label(f"{title} ({len(rows)})", "muted"))
+            for d in rows[:8]:
+                hrs = d["hours_left"]
+                left = f"{hrs:.0f}h left" if hrs < 48 else f"{hrs / 24:.0f} days"
+                status = (d.get("submission_status") or "").replace("_", " ")
+                sub = d["_due"].strftime("%a %d %b %H:%M") + (f" · {status}" if status else "")
+                self._row(left, f"{d['course_code'].split(' ')[0]}  {d['title']}", badge=("DUE", tone), sub=sub,
+                          buttons=(_btn("Start Work", lambda d=d: self._start_work(d), tip="Open it in Chat and Assignments"),
+                                   _btn("Schedule Block", lambda d=d: self._schedule(d), tip="Suggest study time before it is due")),
+                          buttons_below=True)
+
+    def _fill_pulse(self, mem, now: datetime) -> None:
+        horizon = (now + timedelta(days=14)).strftime("%Y-%m-%d %H:%M")
+        nows = now.strftime("%Y-%m-%d %H:%M")
+        rows = []
+        for c in mem.list_courses(active_only=True):
+            due = [d for d in mem.list_deadlines(c["code"]) if nows <= d["due_at"][:16] <= horizon]
+            nxt = f"next: {due[0]['title']} ({due[0]['due_at'][5:10]})" if due else "nothing due in 14 days"
+            rows.append((c["code"].split(" ")[0], f"{len(due)} due · {nxt}"))
+        if not rows:
+            return
+        self._section("COURSE PULSE")
+        for code, text in rows:
+            self._row(code, text)
+
+    def _start_work(self, d: dict[str, Any]) -> None:
+        if self._on_start_work is not None:
+            self._on_start_work({k: v for k, v in d.items() if not k.startswith("_")})
+
+    def _schedule(self, d: dict[str, Any]) -> None:
+        mem = self.memory
+        if mem is None:
+            return
+        props = planner.propose(mem, deadline_ids={d["id"]}, include_declined=True)
+        if props:
+            planner.new_pending(mem, props)
+            self.set_status(f"Suggested {len(props)} study block(s) for {d['title']}. Review them under Study plan.")
+        else:
+            self.set_status(f"No new block for {d['title']}: already planned, or no free time before it is due.")
+        self.refresh()
 
     @staticmethod
     def _is_study(ev: dict[str, Any]) -> bool:
@@ -232,25 +340,6 @@ class TodayPage(QWidget):
             self._row("", "No classes or deadlines today.", dim=True)
         for _k, t, title, badge, sub, done in sorted(rows, key=lambda r: r[0]):
             self._row(t, title, badge=badge, sub=sub, dim=done)
-
-    def _fill_due(self, mem, now: datetime) -> None:
-        rows = []
-        for d in mem.list_deadlines():
-            try:
-                due = datetime.strptime(d["due_at"][:16], "%Y-%m-%d %H:%M")
-            except ValueError:
-                continue
-            if now <= due <= now + timedelta(days=7):
-                rows.append((due, d))
-        self._section("DUE IN 7 DAYS")
-        if not rows:
-            self._row("", "Nothing due this week.", dim=True)
-        for due, d in sorted(rows, key=lambda x: x[0])[:10]:
-            hrs = (due - now).total_seconds() / 3600
-            left = f"{hrs:.0f}h left" if hrs < 48 else f"{hrs / 24:.0f} days"
-            sub = due.strftime("%a %d %b %H:%M")
-            badge = ("DUE", "badgeErr") if hrs < 48 else ("DUE", "badge")
-            self._row(left, f"{d['course_code'].split(' ')[0]}  {d['title']}", badge=badge, sub=sub)
 
     def _fill_updates(self, mem, now: datetime) -> None:
         since = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
@@ -376,7 +465,7 @@ class TodayPage(QWidget):
 
     # -- preferences editor -------------------------------------------------------------
     def _build_prefs_editor(self) -> None:
-        self._section("STUDY & ALERT PREFERENCES", self.body)
+        self._section("PLANNING & ALERTS", self.body)
         card = QFrame(objectName="card")
         cl = QVBoxLayout(card)
         cl.setContentsMargins(9, 8, 9, 8)
@@ -393,25 +482,19 @@ class TodayPage(QWidget):
                 h.addWidget(w, 1)
             cl.addLayout(h)
 
-        self.p_study_start, self.p_study_end = QLineEdit(), QLineEdit()
-        row("Study between", self.p_study_start, self.p_study_end)
+        cl.addWidget(_label("Study hours and block length are in Settings > Student profile.", "muted"))
         self.p_max = QSpinBox()
         self.p_max.setRange(1, 8)
         self.p_max.setSuffix(" h / day")
-        self.p_block = QSpinBox()
-        self.p_block.setRange(30, 180)
-        self.p_block.setSingleStep(15)
-        self.p_block.setSuffix(" min blocks")
-        row("Study load", self.p_max, self.p_block)
-        self.p_weekend = QCheckBox("Allow weekends")
-        row("", self.p_weekend)
+        self.p_weekend = QCheckBox("Weekends")
+        row("Study load", self.p_max, self.p_weekend)
         self.p_quiet_start, self.p_quiet_end = QLineEdit(), QLineEdit()
         row("Quiet hours", self.p_quiet_start, self.p_quiet_end)
         self.p_brief = QLineEdit()
         row("Morning brief at", self.p_brief)
         self.p_muted = QLineEdit(placeholderText="e.g. MPU3123, ENG110")
         row("Mute courses", self.p_muted)
-        for sb in (self.p_max, self.p_block):
+        for sb in (self.p_max,):
             sb.setStyleSheet("QSpinBox{color:#f4f4f5;background:rgba(255,255,255,10);border:1px solid rgba(255,255,255,20);border-radius:8px;padding:3px 6px;}")
         br = QHBoxLayout()
         br.addWidget(_btn("Save preferences", self._save_prefs, primary=True))
@@ -421,12 +504,10 @@ class TodayPage(QWidget):
 
     def _load_prefs(self, mem) -> None:
         p = planner.get_prefs(mem)
-        for w, k in ((self.p_study_start, "study_start"), (self.p_study_end, "study_end"), (self.p_quiet_start, "quiet_start"),
-                     (self.p_quiet_end, "quiet_end"), (self.p_brief, "brief_time")):
+        for w, k in ((self.p_quiet_start, "quiet_start"), (self.p_quiet_end, "quiet_end"), (self.p_brief, "brief_time")):
             if not w.hasFocus():
                 w.setText(p[k])
         self.p_max.setValue(int(p["max_hours_per_day"]))
-        self.p_block.setValue(int(p["block_minutes"]))
         self.p_weekend.setChecked(bool(p["weekend_study"]))
         if not self.p_muted.hasFocus():
             self.p_muted.setText(", ".join(p["muted_courses"]))
@@ -435,8 +516,7 @@ class TodayPage(QWidget):
         mem = self.memory
         if mem is None:
             return
-        values = {"study_start": self.p_study_start.text(), "study_end": self.p_study_end.text(),
-                  "max_hours_per_day": self.p_max.value(), "block_minutes": self.p_block.value(),
+        values = {"max_hours_per_day": self.p_max.value(),
                   "weekend_study": self.p_weekend.isChecked(), "quiet_start": self.p_quiet_start.text(),
                   "quiet_end": self.p_quiet_end.text(), "brief_time": self.p_brief.text(), "muted_courses": self.p_muted.text()}
         errors = []
