@@ -54,9 +54,13 @@ class PolicyEngine:
             else:
                 self._overrides[tool_name] = tier if isinstance(tier, RiskTier) else RiskTier(str(tier).lower())
 
-    def effective_tier(self, spec: ToolSpec) -> RiskTier:
+    def effective_tier(self, spec: ToolSpec, args: Optional[dict[str, Any]] = None) -> RiskTier:
         with self._lock:
-            return self._overrides.get(spec.name, spec.risk_tier)
+            if spec.name in self._overrides:
+                return self._overrides[spec.name]
+            if args is not None and spec.tier_resolver is not None:
+                return spec.tier_resolver(args)
+            return spec.risk_tier
 
     def execute_or_queue(
         self,
@@ -90,8 +94,8 @@ class PolicyEngine:
                 llm_payload={"ok": False, "error": msg},
             )
 
-        tier = self.effective_tier(spec)
         clean_args, err = spec.validate_and_clean(raw_args)
+        tier = self.effective_tier(spec, clean_args if not err else None)
         if err:
             aid = self.memory.add_audit(
                 run_id=run_id,

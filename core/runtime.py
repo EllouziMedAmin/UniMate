@@ -8,7 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
-from tools import build_lecture_tools, build_moodle_tools, build_workspace_tools
+from tools import build_assignment_tools, build_lecture_tools, build_moodle_tools, build_workspace_tools
 
 from .agent import AgentLoop, AgentRunResult
 from .config import UniMateConfig, load_config
@@ -264,6 +264,7 @@ def create_runtime(
     registry = ToolRegistry()
     registry.register_many(build_moodle_tools(memory, moodle))
     registry.register_many(build_workspace_tools(memory))
+    registry.register_many(build_assignment_tools(memory, data_dir=cfg.data_dir, bus=bus))
     registry.register_many(build_lecture_tools(memory, lecture_mgr, flashcards_dir=flashcards_dir))
 
     policy = PolicyEngine(memory, registry, bus, tier_overrides=overrides)

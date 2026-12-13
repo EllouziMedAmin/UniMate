@@ -209,6 +209,19 @@ CREATE TABLE IF NOT EXISTS flashcards (
     csv_path    TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS workspace_artifacts (
+    id          TEXT PRIMARY KEY,
+    thread_id   TEXT NOT NULL DEFAULT '',
+    assign_id   TEXT NOT NULL,
+    course_code TEXT NOT NULL,
+    rel_path    TEXT NOT NULL,
+    abs_path    TEXT NOT NULL,
+    sha256      TEXT NOT NULL DEFAULT '',
+    produced_by TEXT NOT NULL DEFAULT 'agent',
+    status      TEXT NOT NULL DEFAULT 'draft',
+    updated_at  TEXT NOT NULL
+);
 """
 
 
@@ -264,6 +277,11 @@ class MemoryStore:
                 ("timemodified", "INTEGER NOT NULL DEFAULT 0"),
                 ("is_cached", "INTEGER NOT NULL DEFAULT 0"),
                 ("indexed", "INTEGER NOT NULL DEFAULT 0"),
+            ),
+            "submissions": (
+                ("policy_warning", "TEXT NOT NULL DEFAULT ''"),
+                ("style_report_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("thread_id", "TEXT NOT NULL DEFAULT ''"),
             ),
         }
         for table, specs in table_migrations.items():
@@ -1114,3 +1132,217 @@ class MemoryStore:
             cur = self._conn.execute(f"DELETE FROM flashcards WHERE id IN ({placeholders})", tuple(card_ids))
             self._conn.commit()
             return int(cur.rowcount)
+
+    # -- Workspace Artifacts & Assignment Rubrics (SPEC-02) ------------------
+    def upsert_artifact(
+        self,
+        *,
+        assign_id: str,
+        course_code: str,
+        rel_path: str,
+        abs_path: str,
+        sha256: str = "",
+        produced_by: str = "agent",
+        status: str = "draft",
+        thread_id: str = "",
+    ) -> dict[str, Any]:
+        ts = _now_iso()
+        cc = (course_code or "GEN").strip().upper()
+        aid = str(assign_id).strip()
+        rp = str(rel_path).replace("\\", "/").lstrip("/")
+        with self._lock:
+            existing = self._one(
+                "SELECT * FROM workspace_artifacts WHERE assign_id = ? AND UPPER(course_code) = UPPER(?) AND rel_path = ?",
+                (aid, cc, rp),
+            )
+            if existing is not None:
+                art_id = existing["id"]
+                self._conn.execute(
+                    """
+                    UPDATE workspace_artifacts
+                    SET thread_id = CASE WHEN ? != '' THEN ? ELSE thread_id END,
+                        abs_path = ?, sha256 = ?, produced_by = ?, status = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (thread_id, thread_id, str(abs_path), sha256, produced_by, status, ts, art_id),
+                )
+            else:
+                art_id = _new_id("art")
+                self._conn.execute(
+                    """
+                    INSERT INTO workspace_artifacts(id, thread_id, assign_id, course_code, rel_path, abs_path, sha256, produced_by, status, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (art_id, thread_id, aid, cc, rp, str(abs_path), sha256, produced_by, status, ts),
+                )
+            self._conn.commit()
+            row = self._one("SELECT * FROM workspace_artifacts WHERE id = ?", (art_id,))
+        return row or {}
+
+    def get_artifact(self, artifact_id: str) -> Optional[dict[str, Any]]:
+        return self._one("SELECT * FROM workspace_artifacts WHERE id = ?", (artifact_id,))
+
+    def delete_artifact(self, artifact_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM workspace_artifacts WHERE id = ?", (artifact_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def list_artifacts(
+        self,
+        *,
+        assign_id: str = "",
+        course_code: str = "",
+        thread_id: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if assign_id.strip():
+            clauses.append("assign_id = ?")
+            params.append(assign_id.strip())
+        if course_code.strip():
+            clauses.append("UPPER(course_code) = UPPER(?)")
+            params.append(course_code.strip())
+        if thread_id.strip():
+            clauses.append("thread_id = ?")
+            params.append(thread_id.strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(500, int(limit)))
+        params.append(lim)
+        return self._rows(
+            f"SELECT * FROM workspace_artifacts {where} ORDER BY updated_at DESC LIMIT ?",
+            tuple(params),
+        )
+
+    def _hydrate_submission(self, row: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        if row is None:
+            return None
+        row["rubric"] = json.loads(row.get("rubric_json") or "[]")
+        row["style_report"] = json.loads(row.get("style_report_json") or "{}")
+        return row
+
+    def get_submission_by_assign(self, assign_id: str, course_code: str = "") -> Optional[dict[str, Any]]:
+        aid = str(assign_id).strip()
+        if not aid:
+            return None
+        row = self._one("SELECT * FROM submissions WHERE id = ?", (aid,))
+        if row is None and course_code.strip():
+            row = self._one(
+                "SELECT * FROM submissions WHERE id = ? AND UPPER(course_code) = UPPER(?)",
+                (f"assign_{aid}", course_code.strip()),
+            )
+        return self._hydrate_submission(row)
+
+    def upsert_rubric(
+        self,
+        assign_id: str,
+        course_code: str,
+        items: list[dict[str, Any]],
+        *,
+        assignment_title: str = "",
+        thread_id: str = "",
+    ) -> dict[str, Any]:
+        ts = _now_iso()
+        aid = str(assign_id).strip()
+        cc = (course_code or "GEN").strip().upper()
+        rubric_str = json.dumps(items, ensure_ascii=False)
+        with self._lock:
+            existing = self._one("SELECT * FROM submissions WHERE id = ?", (aid,))
+            if existing is not None:
+                self._conn.execute(
+                    """
+                    UPDATE submissions
+                    SET rubric_json = ?,
+                        course_code = CASE WHEN ? != '' THEN ? ELSE course_code END,
+                        assignment_title = CASE WHEN ? != '' THEN ? ELSE assignment_title END,
+                        thread_id = CASE WHEN ? != '' THEN ? ELSE thread_id END
+                    WHERE id = ?
+                    """,
+                    (rubric_str, cc, cc, assignment_title, assignment_title, thread_id, thread_id, aid),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO submissions(
+                        id, course_code, assignment_title, filename, file_size_kb,
+                        rubric_json, status, submitted_at, created_at,
+                        policy_warning, style_report_json, thread_id
+                    )
+                    VALUES (?, ?, ?, '', 0, ?, 'in_progress', '', ?, '', '{}', ?)
+                    """,
+                    (aid, cc, assignment_title or f"Assignment {aid}", rubric_str, ts, thread_id),
+                )
+            self._conn.commit()
+            row = self._one("SELECT * FROM submissions WHERE id = ?", (aid,))
+        return self._hydrate_submission(row) or {}
+
+    def update_submission_meta(
+        self,
+        assign_id: str,
+        course_code: str = "",
+        *,
+        policy_warning: Optional[str] = None,
+        style_report: Optional[dict[str, Any]] = None,
+        thread_id: Optional[str] = None,
+        status: Optional[str] = None,
+        assignment_title: Optional[str] = None,
+        filename: Optional[str] = None,
+    ) -> dict[str, Any]:
+        ts = _now_iso()
+        aid = str(assign_id).strip()
+        cc = (course_code or "GEN").strip().upper()
+        with self._lock:
+            existing = self._one("SELECT * FROM submissions WHERE id = ?", (aid,))
+            if existing is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO submissions(
+                        id, course_code, assignment_title, filename, file_size_kb,
+                        rubric_json, status, submitted_at, created_at,
+                        policy_warning, style_report_json, thread_id
+                    )
+                    VALUES (?, ?, ?, ?, 0, '[]', ?, '', ?, ?, ?, ?)
+                    """,
+                    (
+                        aid,
+                        cc,
+                        assignment_title or f"Assignment {aid}",
+                        filename or "",
+                        status or "in_progress",
+                        ts,
+                        policy_warning or "",
+                        json.dumps(style_report or {}, ensure_ascii=False),
+                        thread_id or "",
+                    ),
+                )
+            else:
+                updates: list[str] = []
+                params: list[Any] = []
+                if policy_warning is not None:
+                    updates.append("policy_warning = ?")
+                    params.append(policy_warning)
+                if style_report is not None:
+                    updates.append("style_report_json = ?")
+                    params.append(json.dumps(style_report, ensure_ascii=False))
+                if thread_id is not None:
+                    updates.append("thread_id = ?")
+                    params.append(thread_id)
+                if status is not None:
+                    updates.append("status = ?")
+                    params.append(status)
+                if assignment_title is not None:
+                    updates.append("assignment_title = ?")
+                    params.append(assignment_title)
+                if filename is not None:
+                    updates.append("filename = ?")
+                    params.append(filename)
+                if updates:
+                    params.append(aid)
+                    self._conn.execute(
+                        f"UPDATE submissions SET {', '.join(updates)} WHERE id = ?",
+                        tuple(params),
+                    )
+            self._conn.commit()
+            row = self._one("SELECT * FROM submissions WHERE id = ?", (aid,))
+        return self._hydrate_submission(row) or {}
