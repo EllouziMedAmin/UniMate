@@ -7,7 +7,8 @@
 **Status:** ready-for-agent
 
 **Constraints (`AGENTS.md`):**
-- Keep `AgentRuntime` and `PolicyEngine` modular and cycle-free (inject graph/resume callbacks cleanly without circular imports).
+- Keep `AgentRuntime` and `PolicyEngine` modular and cycle-free (inject graph/resume callbacks cleanly without circular imports, e.g. via `core/policy_guard.py`).
+- Preserve backwards-compatible signatures (`AgentRuntime.submit_prompt(text)`, `approve_async(approval_id)`, `reject_async(approval_id)`) and continue emitting `TOOL_FINISHED` (`undoable`, `audit_id`) + `ASSISTANT_MESSAGE` (`undoable_audits`) so existing Qt inline Undo and `tests/verify_phase1.py` stay green.
 - Separate `pytest` tests (`tests/test_*.py`) cleanly from standalone verification scripts (`verify_*.py`).
 
 ## Acceptance Criteria

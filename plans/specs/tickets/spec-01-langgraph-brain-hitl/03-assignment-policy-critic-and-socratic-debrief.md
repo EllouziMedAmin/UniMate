@@ -8,6 +8,7 @@
 
 **Constraints (`AGENTS.md`):**
 - Keep `policy_scanner`, critic evaluation, and Socratic debrief cleanly modularized (staying under 400–500 LOC of explicit logic per module with acyclic imports).
+- Add a lightweight `MemoryStore` helper (e.g., `upsert_submission_policy_warning`) so `policy_scanner` can persist `policy_warning` onto `submissions` before upload (`record_submission_upload` only runs at upload time).
 - Use `pytest` tests with stubbed executor/tool states so this ticket verifies cleanly even before `SPEC-02` merges.
 
 ## Acceptance Criteria
