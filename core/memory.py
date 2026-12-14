@@ -283,6 +283,10 @@ class MemoryStore:
             for col, ddl in specs:
                 if col not in cols:
                     self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+        self._conn.execute(
+            "INSERT OR IGNORE INTO preferences(key, value_json, updated_at) VALUES (?, ?, ?)",
+            ("assist_mode", json.dumps("do_then_teach"), _now_iso()),
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -837,6 +841,79 @@ class MemoryStore:
             assert row is not None
             return row
 
+    def upsert_submission_policy_warning(
+        self,
+        *,
+        policy_warning: str,
+        thread_id: str = "",
+        course_code: str = "",
+        assignment_title: str = "",
+        filename: str = "",
+    ) -> dict[str, Any]:
+        """Persist an Option C policy advisory onto `submissions` before upload."""
+        ts = _now_iso()
+        warn = (policy_warning or "").strip()
+        tid = (thread_id or "").strip()
+        cc = (course_code or "").strip().upper()
+        title = (assignment_title or "").strip()
+        fn = (filename or "").strip()
+
+        with self._lock:
+            existing: Optional[dict[str, Any]] = None
+            if fn and cc:
+                existing = self._one(
+                    "SELECT * FROM submissions WHERE LOWER(filename) = LOWER(?) AND UPPER(course_code) = UPPER(?)",
+                    (fn, cc),
+                )
+            if existing is None and tid and title:
+                existing = self._one(
+                    "SELECT * FROM submissions WHERE thread_id = ? AND LOWER(assignment_title) = LOWER(?) ORDER BY created_at DESC LIMIT 1",
+                    (tid, title),
+                )
+            if existing is None and tid:
+                existing = self._one(
+                    "SELECT * FROM submissions WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (tid,),
+                )
+            if existing is None and cc and title:
+                existing = self._one(
+                    "SELECT * FROM submissions WHERE UPPER(course_code) = UPPER(?) AND LOWER(assignment_title) = LOWER(?) ORDER BY created_at DESC LIMIT 1",
+                    (cc, title),
+                )
+            if existing is None and cc:
+                existing = self._one(
+                    "SELECT * FROM submissions WHERE UPPER(course_code) = UPPER(?) ORDER BY created_at DESC LIMIT 1",
+                    (cc,),
+                )
+
+            if existing is not None:
+                sid = existing["id"]
+                self._conn.execute(
+                    """
+                    UPDATE submissions
+                    SET policy_warning = CASE WHEN ? != '' THEN ? ELSE policy_warning END,
+                        thread_id = CASE WHEN ? != '' THEN ? ELSE thread_id END,
+                        course_code = CASE WHEN ? != '' AND course_code IN ('', 'GEN') THEN ? ELSE course_code END,
+                        assignment_title = CASE WHEN ? != '' AND assignment_title IN ('', 'Assignment Draft') THEN ? ELSE assignment_title END,
+                        filename = CASE WHEN ? != '' AND filename = '' THEN ? ELSE filename END
+                    WHERE id = ?
+                    """,
+                    (warn, warn, tid, tid, cc, cc, title, title, fn, fn, sid),
+                )
+            else:
+                sid = _new_id("sub")
+                self._conn.execute(
+                    """
+                    INSERT INTO submissions(id, thread_id, course_code, assignment_title, filename, file_size_kb, rubric_json, policy_warning, style_report_json, status, submitted_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, 0, '[]', ?, '{}', 'draft_ready', '', ?)
+                    """,
+                    (sid, tid, cc or "GEN", title or "Assignment Draft", fn, warn, ts),
+                )
+            self._conn.commit()
+            row = self._hydrate_submission(self._one("SELECT * FROM submissions WHERE id = ?", (sid,)))
+            assert row is not None
+            return row
+
     # -- Approvals & Audit Log -----------------------------------------------
     def create_approval(
         self,
@@ -989,6 +1066,19 @@ class MemoryStore:
         if row is None:
             return default
         return json.loads(row["value_json"])
+
+    def get_assist_mode(self, default: str = "do_then_teach") -> str:
+        val = str(self.get_pref("assist_mode", default) or default).strip()
+        if val in ("do_then_teach", "socratic", "direct"):
+            return val
+        return default
+
+    def set_assist_mode(self, mode: str) -> str:
+        normalized = (mode or "").strip()
+        if normalized not in ("do_then_teach", "socratic", "direct"):
+            raise ValueError(f"Unsupported assist_mode '{mode}'. Expected do_then_teach, socratic, or direct.")
+        self.set_pref("assist_mode", normalized)
+        return normalized
 
     # -- Recorded Lectures & Flashcards --------------------------------------
     def _hydrate_lecture(self, row: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:

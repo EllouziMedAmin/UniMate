@@ -26,6 +26,7 @@ test:
 
 verify-slas:
 	$(PYTHON) scripts/verify_spec01_slas.py
+	$(PYTHON) scripts/verify_assignment_policy_critic_slas.py
 
 verify-contracts:
 	$(PYTHON) tests/verify_llm_adapter_contracts.py

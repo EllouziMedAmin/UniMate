@@ -23,6 +23,8 @@ from langgraph.stream.transformers import CustomTransformer, UpdatesTransformer
 
 from .config import UniMateConfig
 from .events import EventBus, EventType
+from .assignment_nodes import detect_assist_mode_override, scan_assignment_policy
+from .graph_common import GraphNodeContext
 from .graph_memory import (
     DEFAULT_SUMMARY_TRIGGER_TOKENS,
     DEFAULT_TRIM_KEEP_TOKENS,
@@ -30,13 +32,14 @@ from .graph_memory import (
     trim_for_context,
 )
 from .graph_nodes import (
-    GraphNodeContext,
+    build_assignment_subgraph,
     build_prepare_node,
     build_route_node,
     build_scoped_subgraph,
     classify_route,
 )
 from .graph_state import (
+    DEFAULT_MAX_CRITIQUE_ITERS,
     DEFAULT_MAX_TOOL_STEPS,
     DEFAULT_RECURSION_LIMIT,
     SUBGRAPH_TOOLS,
@@ -54,18 +57,22 @@ from .tools import ToolRegistry
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "DEFAULT_MAX_CRITIQUE_ITERS",
     "DEFAULT_MAX_TOOL_STEPS",
     "DEFAULT_RECURSION_LIMIT",
     "GraphTurnResult",
     "SUBGRAPH_TOOLS",
     "SupervisorState",
     "UniMateSupervisor",
+    "build_assignment_subgraph",
     "build_supervisor_graph",
     "build_workspace_manifest",
     "classify_route",
     "close_graph_checkpointer",
     "create_sqlite_checkpointer",
+    "detect_assist_mode_override",
     "run_supervisor_turn",
+    "scan_assignment_policy",
     "summarization_node",
     "trim_for_context",
 ]
@@ -87,6 +94,11 @@ class GraphTurnResult:
     running_summary: str = ""
     active_course: str = ""
     active_assign_id: str = ""
+    assist_mode: str = "do_then_teach"
+    override_reason: str = ""
+    policy_warning: str = ""
+    critique_iter: int = 0
+    blocking_fixes: list[str] = field(default_factory=list)
     artifacts: dict[str, dict[str, Any]] = field(default_factory=dict)
     rubric_items: list[dict[str, Any]] = field(default_factory=list)
     pending_approval_id: str = ""
@@ -131,9 +143,11 @@ def build_supervisor_graph(
     checkpointer: Optional[BaseCheckpointSaver] = None,
     checkpoint_db_path: Optional[Path | str] = None,
     max_tool_steps: int = DEFAULT_MAX_TOOL_STEPS,
+    max_critique_iters: int = DEFAULT_MAX_CRITIQUE_ITERS,
     summary_trigger_tokens: int = DEFAULT_SUMMARY_TRIGGER_TOKENS,
     summary_keep_tokens: int = DEFAULT_TRIM_KEEP_TOKENS,
     router_fn: Optional[Callable[[str, Mapping[str, Any]], RouteName]] = None,
+    critic_fn: Optional[Callable[[SupervisorState], dict[str, Any]]] = None,
 ) -> CompiledStateGraph:
     """Construct and compile the checkpointed supervisor StateGraph + 3 tool-scoped subgraphs."""
     resolved_model = chat_model or build_chat_model(config, registry=registry, provider=provider)
@@ -151,9 +165,11 @@ def build_supervisor_graph(
         bus=bus,
         chat_model=resolved_model,
         max_tool_steps=max(1, int(max_tool_steps)),
+        max_critique_iters=max(1, int(max_critique_iters)),
         summary_trigger_tokens=max(200, int(summary_trigger_tokens)),
         summary_keep_tokens=max(100, int(summary_keep_tokens)),
         router_fn=router_fn,
+        critic_fn=critic_fn,
     )
 
     course_sub = build_scoped_subgraph("course", ctx)
@@ -212,7 +228,19 @@ def _partial_state_snapshot(graph: CompiledStateGraph, thread_id: str) -> dict[s
                 sub_state = getattr(task, "state", None)
                 sub_vals = getattr(sub_state, "values", None)
                 if isinstance(sub_vals, Mapping):
-                    for key in ("artifacts", "last_exec_result", "tool_steps", "active_assign_id", "rubric_items", "running_summary"):
+                    for key in (
+                        "artifacts",
+                        "last_exec_result",
+                        "tool_steps",
+                        "active_assign_id",
+                        "rubric_items",
+                        "running_summary",
+                        "policy_warning",
+                        "critique_iter",
+                        "blocking_fixes",
+                        "assist_mode",
+                        "override_reason",
+                    ):
                         if sub_vals.get(key):
                             merged[key] = sub_vals[key]
             return merged
@@ -244,6 +272,7 @@ def run_supervisor_turn(
     recursion_limit: int = DEFAULT_RECURSION_LIMIT,
     provider_id: str = "",
     model_name: str = "",
+    initial_state: Optional[Mapping[str, Any]] = None,
 ) -> GraphTurnResult:
     """Execute one student turn through `graph.stream_events(..., version='v3')`."""
     prompt = (user_text or "").strip()
@@ -273,9 +302,14 @@ def run_supervisor_turn(
         "messages": [HumanMessage(content=prompt)],
         "thread_id": tid,
         "run_id": rid,
+        "explicit_assist_mode": assist_mode or "",
     }
     if assist_mode is not None:
         input_state["assist_mode"] = assist_mode
+    if initial_state:
+        for k, v in initial_state.items():
+            if k not in ("messages", "thread_id", "run_id", "explicit_assist_mode"):
+                input_state[k] = v
 
     run_config: dict[str, Any] = {
         "configurable": {"thread_id": tid, "run_id": rid},
@@ -328,6 +362,11 @@ def run_supervisor_turn(
             running_summary=str(partial.get("running_summary") or ""),
             active_course=str(partial.get("active_course") or ""),
             active_assign_id=str(partial.get("active_assign_id") or ""),
+            assist_mode=str(partial.get("assist_mode") or "do_then_teach"),
+            override_reason=str(partial.get("override_reason") or ""),
+            policy_warning=str(partial.get("policy_warning") or ""),
+            critique_iter=int(partial.get("critique_iter") or 0),
+            blocking_fixes=list(partial.get("blocking_fixes") or []),
             artifacts=dict(partial.get("artifacts") or {}),
             rubric_items=list(partial.get("rubric_items") or []),
             pending_approval_id=str(partial.get("pending_approval_id") or ""),
@@ -395,6 +434,11 @@ def run_supervisor_turn(
         running_summary=str(final_state.get("running_summary") or ""),
         active_course=str(final_state.get("active_course") or ""),
         active_assign_id=str(final_state.get("active_assign_id") or ""),
+        assist_mode=str(final_state.get("assist_mode") or "do_then_teach"),
+        override_reason=str(final_state.get("override_reason") or ""),
+        policy_warning=str(final_state.get("policy_warning") or ""),
+        critique_iter=int(final_state.get("critique_iter") or 0),
+        blocking_fixes=list(final_state.get("blocking_fixes") or []),
         artifacts=dict(final_state.get("artifacts") or {}),
         rubric_items=list(final_state.get("rubric_items") or []),
         pending_approval_id=pending_id,
@@ -417,8 +461,11 @@ class UniMateSupervisor:
         provider: Optional[LLMProvider] = None,
         checkpoint_db_path: Optional[Path | str] = None,
         max_tool_steps: int = DEFAULT_MAX_TOOL_STEPS,
+        max_critique_iters: int = DEFAULT_MAX_CRITIQUE_ITERS,
         summary_trigger_tokens: int = DEFAULT_SUMMARY_TRIGGER_TOKENS,
         summary_keep_tokens: int = DEFAULT_TRIM_KEEP_TOKENS,
+        router_fn: Optional[Callable[[str, Mapping[str, Any]], RouteName]] = None,
+        critic_fn: Optional[Callable[[SupervisorState], dict[str, Any]]] = None,
     ) -> None:
         self.bus = bus
         self.graph = build_supervisor_graph(
@@ -430,8 +477,11 @@ class UniMateSupervisor:
             provider=provider,
             checkpoint_db_path=checkpoint_db_path,
             max_tool_steps=max_tool_steps,
+            max_critique_iters=max_critique_iters,
             summary_trigger_tokens=summary_trigger_tokens,
             summary_keep_tokens=summary_keep_tokens,
+            router_fn=router_fn,
+            critic_fn=critic_fn,
         )
 
     def run_turn(
@@ -442,6 +492,7 @@ class UniMateSupervisor:
         assist_mode: Optional[AssistMode] = None,
         run_id: str = "",
         recursion_limit: int = DEFAULT_RECURSION_LIMIT,
+        initial_state: Optional[Mapping[str, Any]] = None,
     ) -> GraphTurnResult:
         return run_supervisor_turn(
             self.graph,
@@ -451,6 +502,7 @@ class UniMateSupervisor:
             run_id=run_id,
             bus=self.bus,
             recursion_limit=recursion_limit,
+            initial_state=initial_state,
         )
 
     def get_thread_state(self, thread_id: str) -> dict[str, Any]:

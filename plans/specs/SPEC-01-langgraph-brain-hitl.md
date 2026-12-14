@@ -85,5 +85,5 @@
 - [ ] `interrupt()` pauses before `moodle_submit_draft` (`0` Moodle uploads before approval) and `Command(resume=...)` completes execution after `approve_async`.
 - [ ] `max_critique_iters=2` and `recursion_limit=28` prevent runaway loops in `tests/test_graph_policy_hitl.py`.
 - [x] Local `summarization_node` + `trim_messages` keeps `<workspace_manifest>` artifacts visible after 15+ synthetic turns.
-- [ ] `policy_scanner` flags `"AI is explicitly forbidden"` via `POLICY_ADVISORY` and still finishes full execution.
-- [ ] `socratic_debrief` runs in `do_then_teach` mode and is skipped in `direct` mode.
+- [x] `policy_scanner` flags `"AI is explicitly forbidden"` via `POLICY_ADVISORY` and still finishes full execution.
+- [x] `socratic_debrief` runs in `do_then_teach` mode and is skipped in `direct` mode.

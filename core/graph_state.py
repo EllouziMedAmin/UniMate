@@ -18,6 +18,7 @@ AssistMode = Literal["do_then_teach", "socratic", "direct"]
 
 DEFAULT_RECURSION_LIMIT = 28
 DEFAULT_MAX_TOOL_STEPS = 8
+DEFAULT_MAX_CRITIQUE_ITERS = 2
 
 SUBGRAPH_TOOLS: dict[RouteName, tuple[str, ...]] = {
     "course": (
@@ -103,6 +104,8 @@ class SupervisorState(TypedDict):
     workspace_manifest: NotRequired[str]
     override_reason: NotRequired[str]
     undoable_audits: NotRequired[list[str]]
+    explicit_assist_mode: NotRequired[str]
+    policy_advisory_run_id: NotRequired[str]
 
 
 def default_supervisor_state(
@@ -297,6 +300,8 @@ def serialize_state_preview(state: Mapping[str, Any]) -> str:
             "assist_mode": state.get("assist_mode", ""),
             "active_course": state.get("active_course", ""),
             "active_assign_id": state.get("active_assign_id", ""),
+            "policy_warning": state.get("policy_warning", ""),
+            "critique_iter": state.get("critique_iter", 0),
             "tool_steps": state.get("tool_steps", 0),
             "artifacts": list((state.get("artifacts") or {}).keys()),
             "rubric_count": len(state.get("rubric_items") or []),

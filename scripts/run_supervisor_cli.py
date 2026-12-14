@@ -46,6 +46,12 @@ class _OfflineSupervisorStub(LLMProvider):
         *,
         allow_tools: bool = True,
     ) -> LLMResponse:
+        if "socratic debrief coach" in system_prompt.lower():
+            return LLMResponse(
+                text="Reviewed verified outputs.",
+                provider_used=self.provider_id,
+                model_used=self.model_name,
+            )
         last = messages[-1] if messages else LLMMessage(role="user", content="")
         if last.role == "tool":
             return LLMResponse(
@@ -54,7 +60,7 @@ class _OfflineSupervisorStub(LLMProvider):
                 model_used=self.model_name,
             )
         low = (last.content or "").lower()
-        if allow_tools and "save note" in low and registry.get("notes_save") is not None:
+        if allow_tools and ("save note" in low or "draft" in low) and registry.get("notes_save") is not None:
             return LLMResponse(
                 tool_calls=[
                     ToolCall(
@@ -62,7 +68,7 @@ class _OfflineSupervisorStub(LLMProvider):
                         name="notes_save",
                         args={
                             "course_code": "DS201",
-                            "title": "CLI Note",
+                            "title": "CLI Draft Note",
                             "content_md": last.content,
                         },
                     )
@@ -83,7 +89,7 @@ class _OfflineSupervisorStub(LLMProvider):
                 model_used=self.model_name,
             )
         return LLMResponse(
-            text=f"Offline reply across {len(messages)} checkpointed messages.",
+            text=f"Offline reply across {len(messages)} checkpointed messages (tools={len(registry.names())}).",
             provider_used=self.provider_id,
             model_used=self.model_name,
         )
@@ -120,6 +126,14 @@ def _build_supervisor(
             title="SVD & Gradient Descent",
             content_md="Gradient descent minimizes loss; SVD decomposes A = U S V^T.",
         )
+        mem.index_chunk(
+            source_type="material",
+            source_id="cli_svd_slides",
+            course_code="DS201",
+            title="Lecture03_SVD.pdf",
+            locator="p.12",
+            content="Singular Value Decomposition factors matrix A into U, Sigma, and V^T.",
+        )
         prov = _OfflineSupervisorStub()
 
     bus = EventBus()
@@ -147,26 +161,46 @@ def _build_supervisor(
 
 def _run_and_print(
     sup: UniMateSupervisor,
+    mem: MemoryStore,
     bus: EventBus,
     prompt: str,
     *,
     thread_id: str,
     assist_mode: str | None,
+    initial_state: dict[str, Any] | None = None,
 ) -> None:
     steps: list[str] = []
     tokens: list[str] = []
+    advisories: list[str] = []
+    rubric_evts: list[dict[str, Any]] = []
     unsub_step = bus.subscribe(EventType.STEP_PROGRESS, lambda ev: steps.append(f"{ev.payload['node']}({ev.payload['iter']}): {ev.payload['label']}"))
     unsub_tok = bus.subscribe(EventType.TOKEN_DELTA, lambda ev: tokens.append(ev.payload["text"]))
+    unsub_pol = bus.subscribe(EventType.POLICY_ADVISORY, lambda ev: advisories.append(str(ev.payload.get("warning") or "")))
+    unsub_rub = bus.subscribe(EventType.RUBRIC_UPDATED, lambda ev: rubric_evts.append(dict(ev.payload)))
     try:
-        res = sup.run_turn(prompt, thread_id=thread_id, assist_mode=assist_mode)  # type: ignore[arg-type]
+        res = sup.run_turn(prompt, thread_id=thread_id, assist_mode=assist_mode, initial_state=initial_state)  # type: ignore[arg-type]
     finally:
         unsub_step()
         unsub_tok()
+        unsub_pol()
+        unsub_rub()
 
     scoped_count = len(SUBGRAPH_TOOLS.get(res.route, ()))  # type: ignore[arg-type]
     print(f"--- Turn (thread={res.thread_id}, run={res.run_id}) ---")
-    print(f"route={res.route} (scoped_tools={scoped_count}) | status={res.status} | tool_steps={res.tool_steps} | {res.duration_ms}ms")
+    print(
+        f"route={res.route} (scoped_tools={scoped_count}) | assist_mode={res.assist_mode} "
+        f"(saved_pref={mem.get_pref('assist_mode')}) | status={res.status} | tool_steps={res.tool_steps} | "
+        f"critique_iter={res.critique_iter} | {res.duration_ms}ms"
+    )
     print(f"provider={res.provider} | model={res.model}")
+    if res.override_reason:
+        print(f"OverrideReason: {res.override_reason}")
+    if res.policy_warning or advisories:
+        print(f"POLICY_ADVISORY: {res.policy_warning or advisories[0]}")
+    if rubric_evts:
+        print(f"RUBRIC_UPDATED: {len(rubric_evts)} event(s), last_passed={rubric_evts[-1].get('passed')}")
+    if res.blocking_fixes:
+        print(f"BlockingFixes: {res.blocking_fixes}")
     print("STEP_PROGRESS:", " -> ".join(steps))
     print(f"TOKEN_DELTA chars={len(''.join(tokens))}")
     print(f"Reply: {res.reply}")
@@ -183,6 +217,8 @@ def main() -> int:
     parser.add_argument("--prompts", nargs="*", default=[], help="Sequence of prompts on the same thread_id.")
     parser.add_argument("--thread-id", type=str, default="cli_thread", help="LangGraph SqliteSaver thread_id.")
     parser.add_argument("--assist-mode", choices=["do_then_teach", "socratic", "direct"], default=None)
+    parser.add_argument("--set-assist-mode", choices=["do_then_teach", "socratic", "direct"], default=None, help="Persist preferences['assist_mode'] before running.")
+    parser.add_argument("--seed-rubric-fail", action="store_true", help="Seed a failing rubric item & exec result to exercise the bounded critic loop.")
     parser.add_argument("--checkpoint-db", type=str, default="", help="Optional path to SqliteSaver DB.")
     parser.add_argument("--interactive", action="store_true", help="Interactive multi-turn REPL.")
     args = parser.parse_args()
@@ -190,7 +226,15 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         mem, bus, reg, sup = _build_supervisor(Path(td), live=args.live, checkpoint_db=args.checkpoint_db)
         try:
-            print(f"UniMate Supervisor ready (tools={len(reg.names())}, thread={args.thread_id})")
+            if args.set_assist_mode:
+                mem.set_assist_mode(args.set_assist_mode)
+            seeded_state: dict[str, Any] | None = None
+            if args.seed_rubric_fail:
+                seeded_state = {
+                    "rubric_items": [{"id": "r1", "label": "Unit tests", "status": "failed", "fix": "Fix failing test assertion"}],
+                    "last_exec_result": {"tool": "sandbox_execute", "ok": False, "exit_code": 1, "stderr": "AssertionError"},
+                }
+            print(f"UniMate Supervisor ready (tools={len(reg.names())}, thread={args.thread_id}, saved_assist_mode={mem.get_assist_mode()})")
             if args.interactive:
                 print("Commands: /manifest, /state, /quit")
                 while True:
@@ -207,6 +251,7 @@ def main() -> int:
                             thread_id=args.thread_id,
                             active_course=str(st.get("active_course") or ""),
                             active_assign_id=str(st.get("active_assign_id") or ""),
+                            policy_warning=str(st.get("policy_warning") or ""),
                             state_artifacts=st.get("artifacts"),
                             state_rubric=st.get("rubric_items"),
                         ))
@@ -215,7 +260,7 @@ def main() -> int:
                         st = sup.get_thread_state(args.thread_id)
                         print({k: v for k, v in st.items() if k != "messages"}, f"messages={len(st.get('messages', []))}")
                         continue
-                    _run_and_print(sup, bus, line, thread_id=args.thread_id, assist_mode=args.assist_mode)
+                    _run_and_print(sup, mem, bus, line, thread_id=args.thread_id, assist_mode=args.assist_mode, initial_state=seeded_state)
                 return 0
 
             prompts = list(args.prompts or [])
@@ -225,7 +270,7 @@ def main() -> int:
                 prompts = ["List my DS201 deadlines", "Save note on Eigenvalues for DS201"]
 
             for p in prompts:
-                _run_and_print(sup, bus, p, thread_id=args.thread_id, assist_mode=args.assist_mode)
+                _run_and_print(sup, mem, bus, p, thread_id=args.thread_id, assist_mode=args.assist_mode, initial_state=seeded_state)
         finally:
             sup.close()
             mem.close()
