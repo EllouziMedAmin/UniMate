@@ -1,0 +1,62 @@
+name: UniMate CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "docs/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Automated Tests & Contract SLAs (Python 3.10)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: requirements.txt
+
+      - name: Install headless Qt system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 \
+            libgl1 \
+            libxkbcommon0 \
+            libfontconfig1 \
+            libdbus-1-3
+
+      - name: Create virtualenv and install locked dependencies
+        run: make setup
+
+      - name: Run pytest unit and integration suite
+        run: make test
+
+      - name: Run SPEC-01 SLA and LLM adapter contract verification
+        run: |
+          make verify-slas
+          make verify-contracts
+
+      - name: Run baseline Phase 1 and Phase 3 Moodle verification
+        run: |
+          make verify-phase1
+          make verify-phase3
