@@ -22,7 +22,8 @@ credentials*.json
 token*.json
 
 # Local data, SQLite memory & downloaded models
-data/
+data/*
+!data/mcp_servers.example.json
 models/
 *.db
 *.sqlite

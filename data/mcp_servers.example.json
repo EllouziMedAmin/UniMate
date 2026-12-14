@@ -1,0 +1,56 @@
+{
+  "servers": {
+    "github": {
+      "enabled": false,
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_PERSONAL_ACCESS_TOKEN}"
+      },
+      "subgraph": "assignment",
+      "badge_key": "github",
+      "default_risk_tier": "read",
+      "risk_overrides": {
+        "create_or_update_file": "confirm",
+        "push_files": "confirm",
+        "create_issue": "confirm",
+        "create_pull_request": "confirm",
+        "merge_pull_request": "confirm",
+        "fork_repository": "confirm",
+        "create_branch": "reversible",
+        "add_issue_comment": "confirm",
+        "update_issue": "confirm"
+      }
+    },
+    "zotero_arxiv": {
+      "enabled": false,
+      "transport": "stdio",
+      "command": "uvx",
+      "args": ["arxiv-mcp-server"],
+      "env": {},
+      "subgraph": "assignment",
+      "badge_key": "search",
+      "default_risk_tier": "read",
+      "risk_overrides": {
+        "download_paper": "reversible"
+      }
+    },
+    "obsidian": {
+      "enabled": false,
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "${OBSIDIAN_VAULT_PATH}"],
+      "env": {},
+      "subgraph": "lecture",
+      "badge_key": "note",
+      "default_risk_tier": "read",
+      "risk_overrides": {
+        "write_file": "reversible",
+        "edit_file": "reversible",
+        "create_directory": "reversible",
+        "move_file": "confirm"
+      }
+    }
+  }
+}

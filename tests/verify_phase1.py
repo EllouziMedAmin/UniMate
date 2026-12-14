@@ -173,26 +173,28 @@ def test_tool_schemas_and_gemini_compat() -> None:
 
     with tempfile.TemporaryDirectory() as td:
         rt = create_runtime(_tmp_cfg(Path(td)), provider=_ScriptedStubProvider([]))
-        reg = rt.registry
-        assert len(reg.names()) == 25, f"Expected 25 tools, got {len(reg.names())}: {reg.names()}"
-        assert len(reg.openai_tools()) == 25
+        try:
+            reg = rt.registry
+            assert len(reg.names()) == 27, f"Expected 27 tools, got {len(reg.names())}: {reg.names()}"
+            assert len(reg.openai_tools()) == 27
 
-        decls = [
-            types.FunctionDeclaration(name=s.name, description=s.description, parameters_json_schema=s.parameters)
-            for s in reg.list_specs()
-        ]
-        assert len(decls) == 25
+            decls = [
+                types.FunctionDeclaration(name=s.name, description=s.description, parameters_json_schema=s.parameters)
+                for s in reg.list_specs()
+            ]
+            assert len(decls) == 27
 
-        sub_spec = reg.get("moodle_submit_draft")
-        assert sub_spec is not None
-        _, err = sub_spec.validate_and_clean({"assign_id": "10"})
-        assert err is not None and "Missing required" in err
+            sub_spec = reg.get("moodle_submit_draft")
+            assert sub_spec is not None
+            _, err = sub_spec.validate_and_clean({"assign_id": "10"})
+            assert err is not None and "Missing required" in err
 
-        cal_spec = reg.get("calendar_list_events")
-        assert cal_spec is not None
-        cleaned, err = cal_spec.validate_and_clean({"days_ahead": "5", "unknown": 99})
-        assert err is None and cleaned == {"days_ahead": 5}
-        rt.shutdown()
+            cal_spec = reg.get("calendar_list_events")
+            assert cal_spec is not None
+            cleaned, err = cal_spec.validate_and_clean({"days_ahead": "5", "unknown": 99})
+            assert err is None and cleaned == {"days_ahead": 5}
+        finally:
+            rt.shutdown()
     print("[PASS] test_tool_schemas_and_gemini_compat")
 
 

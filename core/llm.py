@@ -10,8 +10,10 @@ Automatically rotates past models or providers hitting:
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -45,6 +47,7 @@ class LLMMessage:
     tool_call_id: str = ""
     tool_name: str = ""
     tool_payload: Optional[dict[str, Any]] = None
+    images: list[tuple[bytes, str]] = field(default_factory=list)  # [(raw_bytes, mime_type)]
     raw: Any = None  # Opaque Gemini Content preserving thought signatures
     raw_model: str = ""  # Model that produced `raw`; only replayed on the same model
 
@@ -231,7 +234,14 @@ class GeminiProvider(LLMProvider):
                     contents.append(types.Content(role="model", parts=parts))
                 idx += 1
             else:
-                contents.append(types.Content(role="user", parts=[types.Part.from_text(text=msg.content)]))
+                user_parts: list[Any] = []
+                if msg.content:
+                    user_parts.append(types.Part.from_text(text=msg.content))
+                for img_bytes, mime in msg.images:
+                    user_parts.append(types.Part.from_bytes(data=img_bytes, mime_type=mime or "image/png"))
+                if not user_parts:
+                    user_parts.append(types.Part.from_text(text=""))
+                contents.append(types.Content(role="user", parts=user_parts))
                 idx += 1
         return contents
 
@@ -372,7 +382,19 @@ class OpenAICompatProvider(LLMProvider):
                     ]
                 wire.append(item)
             else:
-                wire.append({"role": "user", "content": msg.content})
+                if msg.images:
+                    content_blocks: list[dict[str, Any]] = []
+                    if msg.content:
+                        content_blocks.append({"type": "text", "text": msg.content})
+                    for img_bytes, mime in msg.images:
+                        b64 = base64.b64encode(img_bytes).decode("ascii")
+                        content_blocks.append({
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime or 'image/png'};base64,{b64}"},
+                        })
+                    wire.append({"role": "user", "content": content_blocks})
+                else:
+                    wire.append({"role": "user", "content": msg.content})
 
         req_kwargs: dict[str, Any] = {
             "model": self.model_name,
@@ -565,6 +587,15 @@ class DynamicFallbackProvider(LLMProvider):
         allow_tools: bool = True,
     ) -> LLMResponse:
         candidates = self._ordered_candidates()
+        has_images = any(bool(m.images) for m in messages)
+        if has_images:
+            # Prefer vision-capable models when images are attached (skip text-only Llama 3.x Groq models)
+            vision_first = [
+                e for e in candidates
+                if not (e[0] == "groq" and "llama-4" not in e[1].lower() and "vision" not in e[1].lower())
+            ]
+            if vision_first:
+                candidates = vision_first
         last_exc: Optional[Exception] = None
         skipped_providers: set[str] = set()
 
@@ -715,3 +746,87 @@ def build_llm_provider(
     elif env_model and env_model.lower() != "auto":
         router.set_preferred(env_model)
     return router
+
+
+def embed_texts(
+    texts: list[str],
+    *,
+    config: Optional[UniMateConfig] = None,
+    dim: int = 768,
+    batch_size: int = 32,
+) -> Optional[list[list[float]]]:
+    """Compute cloud text embeddings (Gemini -> OpenAI fallback) with zero local model weights.
+
+    Returns ``None`` if no embedding API key is configured or the remote API is unreachable,
+    allowing callers (such as ``core.retrieval.hybrid_search``) to fall back cleanly to FTS5.
+    """
+    cleaned = [(t or "").strip()[:8000] for t in texts]
+    if not cleaned:
+        return []
+
+    gemini_key = (
+        (config.key_for_provider("gemini") if config is not None else "")
+        or os.environ.get("GEMINI_API_KEY")
+        or os.environ.get("GOOGLE_API_KEY")
+        or ""
+    ).strip()
+    if gemini_key:
+        try:
+            from google import genai  # type: ignore[import-untyped]
+            from google.genai import types  # type: ignore[import-untyped]
+
+            client = genai.Client(api_key=gemini_key)
+            embed_models = (
+                os.environ.get("UNIMATE_EMBED_MODEL", "").strip() or "gemini-embedding-001",
+                "text-embedding-004",
+            )
+            for model_name in dict.fromkeys(m for m in embed_models if m):
+                try:
+                    vectors: list[list[float]] = []
+                    for i in range(0, len(cleaned), max(1, batch_size)):
+                        batch = cleaned[i : i + max(1, batch_size)]
+                        resp = client.models.embed_content(
+                            model=model_name,
+                            contents=batch,
+                            config=types.EmbedContentConfig(output_dimensionality=dim),
+                        )
+                        embs = getattr(resp, "embeddings", None) or []
+                        if len(embs) != len(batch):
+                            raise RuntimeError(f"Expected {len(batch)} embeddings, got {len(embs)}")
+                        for emb in embs:
+                            vals = list(getattr(emb, "values", None) or [])
+                            if len(vals) != dim:
+                                raise RuntimeError(f"Embedding dimension mismatch: {len(vals)} != {dim}")
+                            vectors.append([float(v) for v in vals])
+                    return vectors
+                except Exception as exc:
+                    log.debug("Gemini embedding model '%s' failed: %s", model_name, exc)
+                    continue
+        except Exception as exc:
+            log.warning("Gemini embeddings unavailable: %s", exc)
+
+    openai_key = (
+        (config.key_for_provider("openai") if config is not None else "")
+        or os.environ.get("OPENAI_API_KEY")
+        or ""
+    ).strip()
+    if openai_key:
+        try:
+            from openai import OpenAI  # type: ignore[import-untyped]
+
+            client = OpenAI(api_key=openai_key, timeout=18.0, max_retries=1)
+            model_name = os.environ.get("UNIMATE_OPENAI_EMBED_MODEL", "").strip() or "text-embedding-3-small"
+            vectors = []
+            for i in range(0, len(cleaned), max(1, batch_size)):
+                batch = cleaned[i : i + max(1, batch_size)]
+                resp = client.embeddings.create(model=model_name, input=batch, dimensions=dim)
+                for item in resp.data:
+                    vals = list(item.embedding)
+                    if len(vals) != dim:
+                        raise RuntimeError(f"Embedding dimension mismatch: {len(vals)} != {dim}")
+                    vectors.append([float(v) for v in vals])
+            return vectors
+        except Exception as exc:
+            log.warning("OpenAI embeddings unavailable: %s", exc)
+
+    return None

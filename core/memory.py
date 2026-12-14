@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
+import struct
 import threading
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
+
+log = logging.getLogger(__name__)
+
+VECTOR_DIM = 768
+
+
+def _serialize_f32(vec: list[float]) -> bytes:
+    return struct.pack(f"{len(vec)}f", *(float(x) for x in vec))
 
 
 def _now_iso() -> str:
@@ -215,7 +225,7 @@ CREATE TABLE IF NOT EXISTS flashcards (
 class MemoryStore:
     """Thread-safe SQLite repository powering UniMate's local memory & audit trail."""
 
-    def __init__(self, db_path: Path | str):
+    def __init__(self, db_path: Path | str, *, enable_vec: bool = True):
         self.db_path = Path(db_path)
         self._is_memory = str(db_path) == ":memory:"
         if not self._is_memory:
@@ -223,13 +233,56 @@ class MemoryStore:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self.vec_enabled: bool = False
+        self.vec_error: str = ""
         with self._lock:
             if not self._is_memory:
                 self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(SCHEMA_SQL)
             self._migrate_schema()
+            if enable_vec:
+                self._init_vec_extension()
             self._conn.commit()
+
+    def _init_vec_extension(self) -> None:
+        """Load sqlite-vec extension and initialize chunks_vec virtual table when available."""
+        try:
+            import sqlite_vec  # type: ignore[import-untyped]
+
+            self._conn.enable_load_extension(True)
+            try:
+                sqlite_vec.load(self._conn)
+            finally:
+                self._conn.enable_load_extension(False)
+            self._conn.execute(
+                f"""
+                CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(
+                    chunk_id INTEGER PRIMARY KEY,
+                    embedding float[{VECTOR_DIM}] distance_metric=cosine
+                )
+                """
+            )
+            self.vec_enabled = True
+            self.vec_error = ""
+        except Exception as exc:
+            self.vec_enabled = False
+            self.vec_error = str(exc)
+            log.warning("sqlite-vec unavailable; falling back to FTS5-only search: %s", exc)
+
+    def _delete_chunk_vecs_for_source(self, source_type: str, source_id: str) -> None:
+        """Remove chunks_vec rows matching a (source_type, source_id) before deleting chunks."""
+        if not self.vec_enabled:
+            return
+        rows = self._conn.execute(
+            "SELECT id FROM chunks WHERE source_type = ? AND source_id = ?",
+            (source_type, source_id),
+        ).fetchall()
+        ids = [int(r["id"]) for r in rows]
+        if not ids:
+            return
+        ph = ",".join("?" for _ in ids)
+        self._conn.execute(f"DELETE FROM chunks_vec WHERE chunk_id IN ({ph})", tuple(ids))
 
     def _migrate_schema(self) -> None:
         table_migrations: dict[str, tuple[tuple[str, str], ...]] = {
@@ -511,10 +564,11 @@ class MemoryStore:
         title: str,
         pages: list[tuple[str, str]],
     ) -> int:
-        """Atomically replace indexed FTS5 chunks for a material/document."""
+        """Atomically replace indexed FTS5 (+ vec0 cleanup) chunks for a material/document."""
         ts = _now_iso()
         cc = course_code.strip().upper()
         with self._lock:
+            self._delete_chunk_vecs_for_source(source_type, source_id)
             self._conn.execute("DELETE FROM chunks WHERE source_type = ? AND source_id = ?", (source_type, source_id))
             count = 0
             for locator, content in pages:
@@ -528,6 +582,83 @@ class MemoryStore:
                 count += 1
             self._conn.commit()
             return count
+
+    def get_chunks_for_source(self, source_type: str, source_id: str) -> list[dict[str, Any]]:
+        return self._rows(
+            "SELECT id, source_type, source_id, course_code, title, locator, content FROM chunks WHERE source_type = ? AND source_id = ? ORDER BY id ASC",
+            (source_type, source_id),
+        )
+
+    def upsert_chunk_embeddings(self, items: list[tuple[int, list[float]]]) -> int:
+        """Insert or replace float[768] embeddings into chunks_vec. No-op if vec0 is disabled."""
+        if not self.vec_enabled or not items:
+            return 0
+        written = 0
+        with self._lock:
+            for chunk_id, vec in items:
+                if len(vec) != VECTOR_DIM:
+                    log.warning("Skipping embedding for chunk %s: expected dim %d, got %d", chunk_id, VECTOR_DIM, len(vec))
+                    continue
+                cid = int(chunk_id)
+                blob = _serialize_f32(vec)
+                self._conn.execute("DELETE FROM chunks_vec WHERE chunk_id = ?", (cid,))
+                self._conn.execute(
+                    "INSERT INTO chunks_vec(chunk_id, embedding) VALUES (?, ?)",
+                    (cid, blob),
+                )
+                written += 1
+            self._conn.commit()
+        return written
+
+    def search_chunks_vec(
+        self,
+        query_embedding: list[float],
+        *,
+        course_code: str = "",
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Cosine KNN search against chunks_vec joined with chunks metadata."""
+        if not self.vec_enabled or len(query_embedding) != VECTOR_DIM:
+            return []
+        lim = max(1, min(50, int(limit)))
+        k = min(200, lim * 5) if course_code.strip() else lim
+        blob = _serialize_f32(query_embedding)
+        try:
+            if course_code.strip():
+                return self._rows(
+                    """
+                    SELECT c.id, c.source_type, c.source_id, c.course_code, c.title, c.locator, c.content,
+                           v.distance AS distance
+                    FROM (
+                        SELECT chunk_id, distance
+                        FROM chunks_vec
+                        WHERE embedding MATCH ? AND k = ?
+                    ) v
+                    JOIN chunks c ON c.id = v.chunk_id
+                    WHERE UPPER(c.course_code) = UPPER(?)
+                    ORDER BY v.distance ASC
+                    LIMIT ?
+                    """,
+                    (blob, k, course_code.strip(), lim),
+                )
+            return self._rows(
+                """
+                SELECT c.id, c.source_type, c.source_id, c.course_code, c.title, c.locator, c.content,
+                       v.distance AS distance
+                FROM (
+                    SELECT chunk_id, distance
+                    FROM chunks_vec
+                    WHERE embedding MATCH ? AND k = ?
+                ) v
+                JOIN chunks c ON c.id = v.chunk_id
+                ORDER BY v.distance ASC
+                LIMIT ?
+                """,
+                (blob, k, lim),
+            )
+        except Exception as exc:
+            log.warning("chunks_vec search failed; falling back to FTS5: %s", exc)
+            return []
 
     def upsert_moodle_calendar_event(
         self,
@@ -684,6 +815,7 @@ class MemoryStore:
 
     def delete_note(self, note_id: str) -> bool:
         with self._lock:
+            self._delete_chunk_vecs_for_source("note", note_id)
             self._conn.execute("DELETE FROM chunks WHERE source_type = 'note' AND source_id = ?", (note_id,))
             cur = self._conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
             self._conn.commit()
@@ -746,6 +878,15 @@ class MemoryStore:
         if status.strip():
             return self._rows("SELECT * FROM emails WHERE status = ? ORDER BY created_at DESC", (status.strip(),))
         return self._rows("SELECT * FROM emails ORDER BY created_at DESC")
+
+    def get_email(self, email_id: str) -> Optional[dict[str, Any]]:
+        return self._one("SELECT * FROM emails WHERE id = ?", (email_id,))
+
+    def delete_email(self, email_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM emails WHERE id = ?", (email_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
 
     def record_email(self, *, recipient: str, subject: str, body: str, status: str = "sent") -> dict[str, Any]:
         mid = _new_id("mail")
@@ -1056,6 +1197,7 @@ class MemoryStore:
 
     def delete_lecture(self, lecture_id: str) -> bool:
         with self._lock:
+            self._delete_chunk_vecs_for_source("lecture", lecture_id)
             self._conn.execute("DELETE FROM chunks WHERE source_type = 'lecture' AND source_id = ?", (lecture_id,))
             cur = self._conn.execute("DELETE FROM lectures WHERE id = ?", (lecture_id,))
             self._conn.commit()
