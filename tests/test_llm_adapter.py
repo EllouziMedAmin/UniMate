@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import Any
 
 import pytest
 from google.genai import types
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, ChatMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
@@ -213,6 +214,28 @@ def test_memory_idempotent_migrations_for_approvals_and_submissions(tmp_path: Pa
     mem2 = MemoryStore(db_path)
     assert mem2.get_approval(apr["id"])["thread_id"] == "thr_abc"
     assert mem2.get_submission(filename="hw1.pdf")["policy_warning"] == "AI is explicitly forbidden"
+
+    # Calling record_submission_upload with empty thread_id/policy_warning preserves prior values
+    up_keep = mem2.record_submission_upload(
+        course_code="DS201",
+        assignment_title="HW1 Revised",
+        filename="hw1.pdf",
+    )
+    assert up_keep["thread_id"] == "thr_abc"
+    assert up_keep["policy_warning"] == "AI is explicitly forbidden"
+    assert up_keep["assignment_title"] == "HW1 Revised"
+
+    # Calling create_approval without thread_id defaults to "" cleanly
+    apr_legacy = mem2.create_approval(
+        run_id="r2",
+        tool_name="moodle_submit_draft",
+        badge_key="moodle",
+        risk_tier="confirm",
+        title="Upload draft 2",
+        summary="Upload hw2.pdf",
+        args={"assign_id": "9002"},
+    )
+    assert apr_legacy["thread_id"] == ""
     mem2.close()
 
 
@@ -277,6 +300,85 @@ def test_adapter_bind_tools_variants_and_scripted_tool_loop() -> None:
     no_tools = model.bind_tools(reg, tool_choice="none")
     no_tools.invoke([HumanMessage(content="just talk")])
     assert prov.calls[-1]["allow_tools"] is False
+
+    # Binding ToolRegistry directly, list[ToolSpec], empty list [], and unknown name error
+    bound_reg = model.bind_tools(reg)
+    bound_reg.invoke([HumanMessage(content="use registry")])
+    assert prov.calls[-1]["tool_names"] == ["course_search", "moodle_submit_draft"]
+    assert prov.calls[-1]["allow_tools"] is True
+
+    spec_only = model.bind_tools([reg.get("moodle_submit_draft")])
+    spec_only.invoke([HumanMessage(content="use spec")])
+    assert prov.calls[-1]["tool_names"] == ["moodle_submit_draft"]
+
+    empty_bound = model.bind_tools([])
+    empty_bound.invoke([HumanMessage(content="no tools")])
+    assert prov.calls[-1]["allow_tools"] is False
+
+    with pytest.raises(ValueError, match="Unknown tool"):
+        model.bind_tools(["nonexistent_tool"])
+
+    # Schema-only handler on ad-hoc bound tool returns clean error ToolResult instead of crashing
+    schema_spec = bound_mixed.bound_registry.get("local_ping")
+    assert schema_spec is not None
+    schema_res = schema_spec.handler({"target": "localhost"})
+    assert schema_res.ok is False and schema_res.error == "schema_only"
+
+
+def test_adapter_content_variants_raw_cache_and_async_stream() -> None:
+    class _OpaqueSentinel:
+        def __init__(self, marker: str) -> None:
+            self.marker = marker
+
+    sentinel = _OpaqueSentinel("sig_opaque")
+    prov = _RecordingProvider([
+        LLMResponse(text="first", raw_message=sentinel, provider_used="gemini", model_used="m1"),
+        LLMResponse(text="second", raw_message={"raw": [1, 2]}, provider_used="gemini", model_used="m1"),
+        LLMResponse(text="third", provider_used="gemini", model_used="m1"),
+        LLMResponse(text="async reply", provider_used="gemini", model_used="m1"),
+        LLMResponse(text="stream reply", provider_used="gemini", model_used="m1"),
+    ])
+    model = FallbackChatModel(provider=prov, registry=_sample_registry())
+
+    # Opaque raw_message stored via raw_ref stays JsonPlusSerializer-safe and replays exact object
+    ai_opaque = model.invoke([
+        HumanMessage(content=[{"type": "text", "text": "Part A"}, "Part B", {"type": "image_url", "url": "x"}]),
+        ChatMessage(role="model", content="prior model turn"),
+        ChatMessage(role="custom", content="prior user turn"),
+    ])
+    assert "raw_ref" in ai_opaque.additional_kwargs
+    serde = JsonPlusSerializer()
+    ai_opaque_rt = serde.loads_typed(serde.dumps_typed(ai_opaque))
+    assert ai_opaque_rt.additional_kwargs["raw_ref"] == ai_opaque.additional_kwargs["raw_ref"]
+
+    # Plain-text & malformed-JSON ToolMessage content + JSON-primitive raw_message
+    ai_prim = model.invoke([
+        HumanMessage(content="turn 2"),
+        ai_opaque_rt,
+        ToolMessage(content="plain ok", tool_call_id="c_plain", name="course_search"),
+        ToolMessage(content="{not valid json", tool_call_id="c_badjson", name="course_search"),
+    ])
+    assert ai_prim.additional_kwargs["raw_message"] == {"raw": [1, 2]}
+    sent_msgs = prov.calls[0]["messages"]
+    assert sent_msgs[0].content == "Part A\nPart B"
+    assert sent_msgs[1].role == "assistant"
+    assert sent_msgs[2].role == "user"
+
+    sent_turn2 = prov.calls[1]["messages"]
+    assert sent_turn2[1].raw is sentinel
+    assert sent_turn2[2].tool_payload == {"result": "plain ok"}
+    assert sent_turn2[3].tool_payload == {"result": "{not valid json"}
+
+    # Replaying JSON-primitive raw_message preserves it verbatim
+    model.invoke([HumanMessage(content="turn 3"), ai_prim])
+    assert prov.calls[2]["messages"][1].raw == {"raw": [1, 2]}
+
+    # Async ainvoke() and synchronous stream() work through BaseChatModel
+    ai_async = asyncio.run(model.ainvoke([HumanMessage(content="async check")]))
+    assert ai_async.content == "async reply"
+
+    chunks = list(model.stream([HumanMessage(content="stream check")]))
+    assert "".join(str(c.content) for c in chunks) == "stream reply"
 
 
 def test_adapter_gemini_thought_signature_replay_and_sqlite_serde() -> None:
