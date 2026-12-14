@@ -141,20 +141,24 @@ CREATE TABLE IF NOT EXISTS emails (
 );
 
 CREATE TABLE IF NOT EXISTS submissions (
-    id               TEXT PRIMARY KEY,
-    course_code      TEXT NOT NULL,
-    assignment_title TEXT NOT NULL,
-    filename         TEXT NOT NULL,
-    file_size_kb     INTEGER NOT NULL DEFAULT 0,
-    rubric_json      TEXT NOT NULL DEFAULT '[]',
-    status           TEXT NOT NULL DEFAULT 'draft_ready',
-    submitted_at     TEXT NOT NULL DEFAULT '',
-    created_at       TEXT NOT NULL
+    id                TEXT PRIMARY KEY,
+    thread_id         TEXT NOT NULL DEFAULT '',
+    course_code       TEXT NOT NULL,
+    assignment_title  TEXT NOT NULL,
+    filename          TEXT NOT NULL,
+    file_size_kb      INTEGER NOT NULL DEFAULT 0,
+    rubric_json       TEXT NOT NULL DEFAULT '[]',
+    policy_warning    TEXT NOT NULL DEFAULT '',
+    style_report_json TEXT NOT NULL DEFAULT '{}',
+    status            TEXT NOT NULL DEFAULT 'draft_ready',
+    submitted_at      TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS approvals (
     id                 TEXT PRIMARY KEY,
     run_id             TEXT NOT NULL,
+    thread_id          TEXT NOT NULL DEFAULT '',
     tool_name          TEXT NOT NULL,
     badge_key          TEXT NOT NULL DEFAULT 'search',
     risk_tier          TEXT NOT NULL DEFAULT 'confirm',
@@ -264,6 +268,14 @@ class MemoryStore:
                 ("timemodified", "INTEGER NOT NULL DEFAULT 0"),
                 ("is_cached", "INTEGER NOT NULL DEFAULT 0"),
                 ("indexed", "INTEGER NOT NULL DEFAULT 0"),
+            ),
+            "submissions": (
+                ("thread_id", "TEXT NOT NULL DEFAULT ''"),
+                ("policy_warning", "TEXT NOT NULL DEFAULT ''"),
+                ("style_report_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ),
+            "approvals": (
+                ("thread_id", "TEXT NOT NULL DEFAULT ''"),
             ),
         }
         for table, specs in table_migrations.items():
@@ -761,24 +773,37 @@ class MemoryStore:
             assert row is not None
             return row
 
+    def _hydrate_submission(self, row: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        if row is None:
+            return None
+        row["rubric"] = json.loads(row.get("rubric_json") or "[]")
+        row["style_report"] = json.loads(row.get("style_report_json") or "{}")
+        return row
+
     def get_submission(self, course_code: str = "", filename: str = "") -> Optional[dict[str, Any]]:
         if filename.strip():
             row = self._one("SELECT * FROM submissions WHERE LOWER(filename) LIKE ?", (f"%{filename.strip().lower()}%",))
             if row:
-                row["rubric"] = json.loads(row["rubric_json"] or "[]")
-                return row
+                return self._hydrate_submission(row)
         if course_code.strip():
             row = self._one("SELECT * FROM submissions WHERE UPPER(course_code) = UPPER(?) ORDER BY created_at DESC LIMIT 1", (course_code.strip(),))
             if row:
-                row["rubric"] = json.loads(row["rubric_json"] or "[]")
-                return row
+                return self._hydrate_submission(row)
         row = self._one("SELECT * FROM submissions ORDER BY created_at DESC LIMIT 1")
-        if row:
-            row["rubric"] = json.loads(row["rubric_json"] or "[]")
-        return row
+        return self._hydrate_submission(row)
 
-    def record_submission_upload(self, *, course_code: str, assignment_title: str, filename: str) -> dict[str, Any]:
+    def record_submission_upload(
+        self,
+        *,
+        course_code: str,
+        assignment_title: str,
+        filename: str,
+        thread_id: str = "",
+        policy_warning: str = "",
+    ) -> dict[str, Any]:
         ts = _now_iso()
+        tid = (thread_id or "").strip()
+        warn = (policy_warning or "").strip()
         with self._lock:
             existing = self._one(
                 "SELECT * FROM submissions WHERE LOWER(filename) = LOWER(?) AND UPPER(course_code) = UPPER(?)",
@@ -787,17 +812,28 @@ class MemoryStore:
             if existing:
                 sid = existing["id"]
                 self._conn.execute(
-                    "UPDATE submissions SET status = 'submitted_draft', submitted_at = ?, assignment_title = ? WHERE id = ?",
-                    (ts, assignment_title.strip() or existing["assignment_title"], sid),
+                    """
+                    UPDATE submissions
+                    SET status = 'submitted_draft',
+                        submitted_at = ?,
+                        assignment_title = ?,
+                        thread_id = CASE WHEN ? != '' THEN ? ELSE thread_id END,
+                        policy_warning = CASE WHEN ? != '' THEN ? ELSE policy_warning END
+                    WHERE id = ?
+                    """,
+                    (ts, assignment_title.strip() or existing["assignment_title"], tid, tid, warn, warn, sid),
                 )
             else:
                 sid = _new_id("sub")
                 self._conn.execute(
-                    "INSERT INTO submissions(id, course_code, assignment_title, filename, file_size_kb, rubric_json, status, submitted_at, created_at) VALUES (?, ?, ?, ?, 1024, '[]', 'submitted_draft', ?, ?)",
-                    (sid, course_code.strip().upper(), assignment_title.strip(), filename.strip(), ts, ts),
+                    """
+                    INSERT INTO submissions(id, thread_id, course_code, assignment_title, filename, file_size_kb, rubric_json, policy_warning, style_report_json, status, submitted_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, 1024, '[]', ?, '{}', 'submitted_draft', ?, ?)
+                    """,
+                    (sid, tid, course_code.strip().upper(), assignment_title.strip(), filename.strip(), warn, ts, ts),
                 )
             self._conn.commit()
-            row = self._one("SELECT * FROM submissions WHERE id = ?", (sid,))
+            row = self._hydrate_submission(self._one("SELECT * FROM submissions WHERE id = ?", (sid,)))
             assert row is not None
             return row
 
@@ -813,16 +849,17 @@ class MemoryStore:
         summary: str,
         args: dict[str, Any],
         approve_label: str = "Approve",
+        thread_id: str = "",
     ) -> dict[str, Any]:
         aid = _new_id("apr")
         ts = _now_iso()
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO approvals(id, run_id, tool_name, badge_key, risk_tier, title, summary, args_json, approve_label, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                INSERT INTO approvals(id, run_id, thread_id, tool_name, badge_key, risk_tier, title, summary, args_json, approve_label, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
                 """,
-                (aid, run_id, tool_name, badge_key, risk_tier, title, summary, json.dumps(args, ensure_ascii=False), approve_label, ts),
+                (aid, run_id, (thread_id or "").strip(), tool_name, badge_key, risk_tier, title, summary, json.dumps(args, ensure_ascii=False), approve_label, ts),
             )
             self._conn.commit()
         return self.get_approval(aid)  # type: ignore[return-value]

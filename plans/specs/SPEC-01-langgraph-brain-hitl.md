@@ -19,14 +19,14 @@
 ### Edge Cases & Failure States
 - **EC-1 (Rejection on `interrupt()`):** When user clicks Reject, `Command(resume={"action": "reject", "reason": ...})` runs; the graph skips the mutation and summarizes remaining workspace artifacts without crashing.
 - **EC-2 (Recursion / Step Budget Hit):** If `recursion_limit=28` or `max_tool_steps=8` is reached, `GraphRecursionError` is caught cleanly; partial `workspace_artifacts` are preserved and summarized honestly.
-- **EC-3 (Context Window Growth):** When message history exceeds `~6,000` tokens, `SummarizationNode` folds older turns into `running_summary` while `trim_messages(..., strategy="last", start_on="human", end_on=("human", "tool"))` preserves intact tool-call pairs and `<workspace_manifest>` keeps file paths visible.
-- **FS-1 (LLM Failover & Unconfigured Key):** Wrapped `DynamicFallbackProvider` (`core/llm.py`) handles `429`/`402`/`503`/`404`/`401` cooldowns; if `UnconfiguredProvider`, emits `RUN_ERROR` honestly without fabricating tool calls.
+- **EC-3 (Context Window Growth):** When message history exceeds `~6,000` tokens, a local `summarization_node` helper folds older turns into `running_summary` while `langchain_core.messages.trim_messages(..., strategy="last", start_on="human", end_on=("human", "tool"))` preserves intact tool-call pairs and `<workspace_manifest>` keeps file paths visible.
+- **FS-1 (LLM Failover & Unconfigured Key):** Wrapped `DynamicFallbackProvider` (`core/llm.py`) via `FallbackChatModel` (`core/llm_adapter.py`) handles `429`/`402`/`503`/`404`/`401` cooldowns; if `UnconfiguredProvider`, emits `RUN_ERROR` honestly without fabricating tool calls.
 
 ---
 
 ## 2. API / Internal Contract
 
-- **`SupervisorState` (`TypedDict` in `core/graph.py`):**
+- **`SupervisorState` (`TypedDict` exported by `core/graph.py`, optionally defined in `core/graph_state.py` to stay under the 400–500 LOC cap):**
   ```python
   class SupervisorState(TypedDict):
       messages: Annotated[list[AnyMessage], add_messages]
@@ -68,7 +68,7 @@
 - **Loading:** Emits `STEP_PROGRESS` (`Planning...`, `Checking Rubric...`, `Calibrating Voice...`, `Reviewing...`) + `TOKEN_DELTA` stream.
 - **Empty:** New `thread_id` initializes clean `SupervisorState` with `assist_mode` loaded from `preferences`.
 - **Error:** `RUN_ERROR` emitted with exact failure reason; `SqliteSaver` keeps last valid checkpoint intact.
-- **Success:** `ASSISTANT_MESSAGE` + `RUN_FINISHED(status="completed"|"awaiting_approval")` + `MascotState.HAPPY` or `NEEDS_APPROVAL`.
+- **Success:** `ASSISTANT_MESSAGE` (including `undoable_audits` and `TOOL_FINISHED` compatibility for inline Qt Undo) + `RUN_FINISHED(status="completed"|"awaiting_approval")` + `MascotState.HAPPY` or `NEEDS_APPROVAL`.
 
 ---
 
@@ -81,9 +81,9 @@
 
 ## 6. Acceptance Checklist
 
-- [ ] `DynamicFallbackProvider` wrapped in LangChain `BaseChatModel` passes `tests/verify_phase1.py` cooldown/failover tests.
+- [x] `DynamicFallbackProvider` wrapped in `FallbackChatModel` (`core/llm_adapter.py`) passes `tests/verify_phase1.py` and `tests/test_llm_adapter.py` cooldown/failover tests.
 - [ ] `interrupt()` pauses before `moodle_submit_draft` (`0` Moodle uploads before approval) and `Command(resume=...)` completes execution after `approve_async`.
 - [ ] `max_critique_iters=2` and `recursion_limit=28` prevent runaway loops in `tests/test_graph_policy_hitl.py`.
-- [ ] `SummarizationNode` + `trim_messages` keeps `<workspace_manifest>` artifacts visible after 15+ synthetic turns.
+- [ ] Local `summarization_node` + `trim_messages` keeps `<workspace_manifest>` artifacts visible after 15+ synthetic turns.
 - [ ] `policy_scanner` flags `"AI is explicitly forbidden"` via `POLICY_ADVISORY` and still finishes full execution.
 - [ ] `socratic_debrief` runs in `do_then_teach` mode and is skipped in `direct` mode.
