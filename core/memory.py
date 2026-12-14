@@ -969,6 +969,16 @@ class MemoryStore:
             self._conn.commit()
         return self.get_approval(approval_id)
 
+    def update_approval_args(self, approval_id: str, args: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Persist edited approval arguments prior to execution."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE approvals SET args_json = ? WHERE id = ?",
+                (json.dumps(args, ensure_ascii=False), approval_id),
+            )
+            self._conn.commit()
+        return self.get_approval(approval_id)
+
     def add_audit(
         self,
         *,

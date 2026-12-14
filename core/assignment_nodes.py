@@ -303,13 +303,6 @@ def evaluate_rubric_critic(
     ctx: GraphNodeContext,
 ) -> tuple[bool, list[str], list[dict[str, Any]]]:
     """Evaluate rubric completion and execution outcomes without blocking `socratic` mode."""
-    if ctx.critic_fn is not None:
-        custom = ctx.critic_fn(state)
-        passed = bool(custom.get("passed", True))
-        fixes = [str(x).strip() for x in (custom.get("blocking_fixes") or []) if str(x).strip()]
-        rubric = list(custom.get("rubric_items") or state.get("rubric_items") or [])
-        return passed, fixes, rubric
-
     rubric: list[dict[str, Any]] = [dict(r) for r in (state.get("rubric_items") or []) if isinstance(r, Mapping)]
     if not rubric:
         sub = ctx.memory.get_submission(course_code=str(state.get("active_course") or ""))
@@ -318,6 +311,13 @@ def evaluate_rubric_critic(
 
     if str(state.get("assist_mode") or "") == "socratic":
         return True, [], rubric
+
+    if ctx.critic_fn is not None:
+        custom = ctx.critic_fn(state)
+        passed = bool(custom.get("passed", True))
+        fixes = [str(x).strip() for x in (custom.get("blocking_fixes") or []) if str(x).strip()]
+        custom_rubric = list(custom.get("rubric_items") or rubric)
+        return passed, fixes, custom_rubric
 
     fixes: list[str] = []
     for idx, item in enumerate(rubric, start=1):
@@ -333,7 +333,8 @@ def evaluate_rubric_critic(
     last_exec = dict(state.get("last_exec_result") or {})
     exec_run_id = str(last_exec.get("run_id") or "")
     cur_run_id = str(state.get("run_id") or "")
-    if last_exec and (not exec_run_id or not cur_run_id or exec_run_id == cur_run_id):
+    exec_status = str(last_exec.get("status") or "")
+    if last_exec and exec_status != "rejected" and (not exec_run_id or not cur_run_id or exec_run_id == cur_run_id):
         exec_tool = str(last_exec.get("tool") or "")
         explicit_fixes = [str(f).strip() for f in (last_exec.get("blocking_fixes") or []) if str(f).strip()]
         fixes.extend(f for f in explicit_fixes if f not in fixes)

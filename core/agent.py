@@ -58,6 +58,12 @@ class AgentRunResult:
     pending_approvals: list[dict[str, Any]] = field(default_factory=list)
     undoable_audits: list[str] = field(default_factory=list)
     error: str = ""
+    thread_id: str = "default"
+    route: str = ""
+    assist_mode: str = "do_then_teach"
+    policy_warning: str = ""
+    critique_iter: int = 0
+    artifacts: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class AgentLoop:
@@ -146,7 +152,6 @@ class AgentLoop:
                 )
                 resp = self.provider.generate(system_prompt, messages, self.registry, allow_tools=True)
 
-                used_prov = resp.provider_used or self.provider.provider_id
                 used_model = resp.model_used or self.provider.model_name
                 if resp.thought:
                     self.bus.publish(EventType.PLAN_THOUGHT, run_id=run_id, step=step, text=resp.thought)

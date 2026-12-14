@@ -17,7 +17,6 @@ import numpy as np
 
 from .audio import (
     AUDIO_SOURCE_LABELS,
-    SAMPLE_RATE,
     VALID_AUDIO_SOURCES,
     WINDOW,
     LoopbackCapture,

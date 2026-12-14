@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +19,7 @@ from core.memory import MemoryStore
 from core.moodle import MoodleService
 from core.policy import PolicyEngine
 from core.speech import ParakeetEngine
-from core.tools import RiskTier, ToolRegistry, ToolResult, ToolSpec
+from core.tools import ToolRegistry
 from tools import build_lecture_tools, build_moodle_tools, build_workspace_tools
 
 

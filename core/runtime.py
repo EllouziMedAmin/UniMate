@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import logging
 import threading
+import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
 from tools import build_lecture_tools, build_moodle_tools, build_workspace_tools
 
-from .agent import AgentLoop, AgentRunResult
+from .agent import AgentRunResult
 from .config import UniMateConfig, load_config
 from .events import EventBus, EventType
+from .graph import GraphTurnResult, UniMateSupervisor
+from .graph_hitl import build_fallback_outcome
+from .graph_state import AssistMode
 from .hotkeys import GlobalHotkeyManager
 from .lecture import LectureSessionManager
 from .llm import LLMProvider, build_llm_provider
@@ -43,6 +47,8 @@ class AgentRuntime:
         moodle: MoodleService,
         scheduler: LectureReminderScheduler,
         hotkeys: Optional[GlobalHotkeyManager] = None,
+        checkpoint_db_path: Optional[Path | str] = None,
+        supervisor: Optional[UniMateSupervisor] = None,
     ) -> None:
         self.config = config
         self.memory = memory
@@ -58,13 +64,27 @@ class AgentRuntime:
         self._sleeping = False
         self.hotkey_status: dict[str, bool] = {}
 
-        self.agent = AgentLoop(
-            config=config,
-            provider=provider,
-            registry=registry,
-            policy=policy,
-            memory=memory,
-            bus=bus,
+        if supervisor is not None:
+            self.supervisor = supervisor
+        else:
+            resolved_ckpt = (
+                checkpoint_db_path
+                if checkpoint_db_path is not None
+                else (":memory:" if str(memory.db_path) == ":memory:" else Path(config.data_dir) / "unimate_checkpoints.db")
+            )
+            self.supervisor = UniMateSupervisor(
+                config=config,
+                memory=memory,
+                registry=registry,
+                policy=policy,
+                bus=bus,
+                provider=provider,
+                checkpoint_db_path=resolved_ckpt,
+            )
+        self.policy.bind_resume_callbacks(
+            can_resume=self._can_resume_approval,
+            on_approve=self._approve_sync,
+            on_reject=self._reject_sync,
         )
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="unimate-agent")
         self._cancel_event = threading.Event()
@@ -78,18 +98,254 @@ class AgentRuntime:
         return self._sleeping
 
     # -- Agent prompts & safety gate -----------------------------------------
-    def submit_prompt(self, text: str) -> Future[AgentRunResult]:
+    def _can_resume_approval(self, thread_id: str, approval_id: str) -> bool:
+        return bool(thread_id) and self.supervisor.has_pending_interrupt(thread_id, approval_id=approval_id)
+
+    def _publish_turn_completion(self, turn: GraphTurnResult) -> list[dict[str, Any]]:
+        pending_approvals: list[dict[str, Any]] = []
+        if turn.pending_approval_id:
+            row = self.memory.get_approval(turn.pending_approval_id)
+            if row is not None:
+                pending_approvals.append(row)
+
+        if turn.status == "error":
+            self.memory.add_message(
+                role="assistant",
+                content=turn.reply,
+                run_id=turn.run_id,
+                meta={"error": True, "thread_id": turn.thread_id},
+            )
+            self.bus.publish(EventType.STATE_CHANGED, state="error", tool="", reason="Error")
+            self.bus.publish(
+                EventType.BUBBLE_NOTICE,
+                tag="",
+                title="Couldn't complete that",
+                body=(turn.error or turn.reply)[:140],
+                auto_hide_ms=4500,
+                approval_id="",
+                approve_label="",
+            )
+            self.bus.publish(
+                EventType.RUN_FINISHED,
+                run_id=turn.run_id,
+                status="error",
+                steps=turn.tool_steps,
+                duration_ms=turn.duration_ms,
+            )
+            return pending_approvals
+
+        self.memory.add_message(
+            role="assistant",
+            content=turn.reply,
+            run_id=turn.run_id,
+            meta={
+                "status": turn.status,
+                "steps": turn.tool_steps,
+                "provider": turn.provider,
+                "model": turn.model,
+                "thread_id": turn.thread_id,
+                "route": turn.route,
+                "pending_approvals": [a["id"] for a in pending_approvals],
+            },
+        )
+        self.bus.publish(
+            EventType.ASSISTANT_MESSAGE,
+            run_id=turn.run_id,
+            text=turn.reply,
+            provider=turn.provider,
+            model=turn.model,
+            steps=turn.tool_steps,
+            pending_approvals=[a["id"] for a in pending_approvals],
+            undoable_audits=list(turn.undoable_audits),
+        )
+
+        if pending_approvals:
+            first = pending_approvals[0]
+            self.bus.publish(
+                EventType.STATE_CHANGED,
+                state="needs_approval",
+                tool=first["badge_key"],
+                reason=first["title"],
+            )
+            self.bus.publish(
+                EventType.BUBBLE_NOTICE,
+                tag="APPROVAL",
+                title=first["title"],
+                body=first["summary"],
+                auto_hide_ms=0,
+                approval_id=first["id"],
+                approve_label=first["approve_label"],
+            )
+        elif turn.status in ("completed", "max_steps"):
+            short_body = turn.reply.splitlines()[0][:130] if turn.reply else "Done."
+            self.bus.publish(EventType.STATE_CHANGED, state="happy", tool="", reason="Done")
+            self.bus.publish(
+                EventType.BUBBLE_NOTICE,
+                tag="",
+                title="UniMate",
+                body=short_body,
+                auto_hide_ms=4200,
+                approval_id="",
+                approve_label="",
+            )
+        else:
+            self.bus.publish(EventType.STATE_CHANGED, state="idle", tool="", reason="Cancelled")
+
+        self.bus.publish(
+            EventType.RUN_FINISHED,
+            run_id=turn.run_id,
+            status=turn.status,
+            steps=turn.tool_steps,
+            duration_ms=turn.duration_ms,
+        )
+        return pending_approvals
+
+    def _run_prompt_sync(
+        self,
+        text: str,
+        *,
+        thread_id: str = "default",
+        assist_mode: Optional[AssistMode] = None,
+    ) -> AgentRunResult:
+        prompt = (text or "").strip()
+        tid = (thread_id or "default").strip() or "default"
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+
+        if not prompt:
+            return AgentRunResult(
+                run_id=run_id,
+                status="error",
+                reply="Enter a question or task for UniMate.",
+                steps=0,
+                duration_ms=0,
+                provider=self.provider.provider_id,
+                model=self.provider.model_name,
+                error="Empty prompt.",
+                thread_id=tid,
+            )
+
+        self.memory.add_message(role="user", content=prompt, run_id=run_id, meta={"thread_id": tid})
+        self.bus.publish(
+            EventType.RUN_STARTED,
+            run_id=run_id,
+            prompt=prompt,
+            provider=self.provider.provider_id,
+            model=self.provider.model_name,
+            thread_id=tid,
+        )
+        self.bus.publish(EventType.STATE_CHANGED, state="thinking", tool="", reason="Planning next step...")
+
+        turn = self.supervisor.run_turn(
+            prompt,
+            thread_id=tid,
+            assist_mode=assist_mode,
+            run_id=run_id,
+            cancel_event=self._cancel_event,
+        )
+        pending_approvals = self._publish_turn_completion(turn)
+        return AgentRunResult(
+            run_id=turn.run_id,
+            status=turn.status,
+            reply=turn.reply,
+            steps=turn.tool_steps,
+            duration_ms=turn.duration_ms,
+            provider=turn.provider,
+            model=turn.model,
+            pending_approvals=pending_approvals,
+            undoable_audits=list(turn.undoable_audits),
+            error=turn.error,
+            thread_id=turn.thread_id,
+            route=turn.route,
+            assist_mode=turn.assist_mode,
+            policy_warning=turn.policy_warning,
+            critique_iter=turn.critique_iter,
+            artifacts=dict(turn.artifacts),
+        )
+
+    def _approve_sync(
+        self,
+        approval_id: str,
+        *,
+        edited_args: Optional[dict[str, Any]] = None,
+    ) -> ExecutionOutcome:
+        row = self.memory.get_approval(approval_id)
+        if row is None or row["status"] != "pending":
+            return self.policy.execute_approved(approval_id, edited_args=edited_args)
+        tid = str(row.get("thread_id") or "").strip()
+        if tid and self.supervisor.has_pending_interrupt(tid, approval_id=approval_id):
+            turn = self.supervisor.resume_approval(
+                approval_id,
+                thread_id=tid,
+                action="approve",
+                edited_args=edited_args,
+                run_id=str(row.get("run_id") or ""),
+                cancel_event=self._cancel_event,
+            )
+            self._publish_turn_completion(turn)
+            if isinstance(turn.approval_outcome, ExecutionOutcome):
+                return turn.approval_outcome
+            updated = self.memory.get_approval(approval_id)
+            ok = bool(updated and updated.get("status") == "approved")
+            return build_fallback_outcome(turn.reply, approval_row=updated or row, ok=ok)
+        return self.policy.execute_approved(approval_id, edited_args=edited_args)
+
+    def _reject_sync(
+        self,
+        approval_id: str,
+        reason: str = "Rejected by user.",
+    ) -> tuple[bool, str]:
+        row = self.memory.get_approval(approval_id)
+        if row is None or row["status"] != "pending":
+            return self.policy.reject_local(approval_id, reason=reason)
+        tid = str(row.get("thread_id") or "").strip()
+        if tid and self.supervisor.has_pending_interrupt(tid, approval_id=approval_id):
+            turn = self.supervisor.resume_approval(
+                approval_id,
+                thread_id=tid,
+                action="reject",
+                reason=reason,
+                run_id=str(row.get("run_id") or ""),
+                cancel_event=self._cancel_event,
+            )
+            self._publish_turn_completion(turn)
+            updated = self.memory.get_approval(approval_id)
+            ok = bool(updated and updated.get("status") == "rejected")
+            msg = f"Rejected: {row['title']}" if ok else (turn.error or turn.reply)
+            return ok, msg
+        return self.policy.reject_local(approval_id, reason=reason)
+
+    def submit_prompt(
+        self,
+        text: str,
+        *,
+        thread_id: str = "default",
+        assist_mode: Optional[AssistMode] = None,
+    ) -> Future[AgentRunResult]:
         self._cancel_event.clear()
-        return self._pool.submit(self.agent.run, text, cancel_event=self._cancel_event)
+        return self._pool.submit(
+            self._run_prompt_sync,
+            text,
+            thread_id=thread_id,
+            assist_mode=assist_mode,
+        )
 
     def cancel_current(self) -> None:
         self._cancel_event.set()
 
-    def approve_async(self, approval_id: str) -> Future[ExecutionOutcome]:
-        return self._pool.submit(self.policy.approve, approval_id)
+    def approve_async(
+        self,
+        approval_id: str,
+        *,
+        edited_args: Optional[dict[str, Any]] = None,
+    ) -> Future[ExecutionOutcome]:
+        return self._pool.submit(self._approve_sync, approval_id, edited_args=edited_args)
 
-    def reject_async(self, approval_id: str, reason: str = "Rejected by user.") -> Future[tuple[bool, str]]:
-        return self._pool.submit(self.policy.reject, approval_id, reason)
+    def reject_async(
+        self,
+        approval_id: str,
+        reason: str = "Rejected by user.",
+    ) -> Future[tuple[bool, str]]:
+        return self._pool.submit(self._reject_sync, approval_id, reason=reason)
 
     def undo_async(self, audit_id: str) -> Future[tuple[bool, str]]:
         return self._pool.submit(self.policy.undo, audit_id)
@@ -236,7 +492,9 @@ class AgentRuntime:
             self.hotkeys.stop()
         self.scheduler.stop()
         self.lecture_mgr.shutdown()
-        self._pool.shutdown(wait=False, cancel_futures=True)
+        on_worker = threading.current_thread().name.startswith("unimate-agent")
+        self._pool.shutdown(wait=not on_worker, cancel_futures=True)
+        self.supervisor.close()
         self.memory.close()
 
 
@@ -245,6 +503,7 @@ def create_runtime(
     *,
     provider: Optional[LLMProvider] = None,
     enable_background_services: bool = False,
+    checkpoint_db_path: Optional[Path | str] = None,
 ) -> AgentRuntime:
     cfg = config or load_config()
     memory = MemoryStore(cfg.db_path)
@@ -299,6 +558,7 @@ def create_runtime(
         moodle=moodle,
         scheduler=scheduler,
         hotkeys=hotkeys,
+        checkpoint_db_path=checkpoint_db_path,
     )
     rt_holder["rt"] = rt
     if enable_background_services:

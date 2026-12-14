@@ -48,6 +48,9 @@ jobs:
       - name: Create virtualenv and install locked dependencies
         run: make setup
 
+      - name: Run ruff lint check
+        run: make lint
+
       - name: Run pytest unit and integration suite
         run: make test
 

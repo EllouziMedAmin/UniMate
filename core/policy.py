@@ -6,7 +6,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .events import EventBus, EventType
 from .memory import MemoryStore
@@ -44,8 +44,24 @@ class PolicyEngine:
         self.bus = bus
         self._lock = threading.RLock()
         self._overrides: dict[str, RiskTier] = {}
+        self._can_resume_fn: Optional[Callable[[str, str], bool]] = None
+        self._on_approve_fn: Optional[Callable[..., ExecutionOutcome]] = None
+        self._on_reject_fn: Optional[Callable[..., tuple[bool, str]]] = None
         for name, tier in (tier_overrides or {}).items():
             self.set_tier_override(name, tier)
+
+    def bind_resume_callbacks(
+        self,
+        *,
+        can_resume: Optional[Callable[[str, str], bool]],
+        on_approve: Optional[Callable[..., ExecutionOutcome]],
+        on_reject: Optional[Callable[..., tuple[bool, str]]],
+    ) -> None:
+        """Register LangGraph checkpoint resume callbacks without introducing circular imports."""
+        with self._lock:
+            self._can_resume_fn = can_resume
+            self._on_approve_fn = on_approve
+            self._on_reject_fn = on_reject
 
     def set_tier_override(self, tool_name: str, tier: str | RiskTier | None) -> None:
         with self._lock:
@@ -65,6 +81,7 @@ class PolicyEngine:
         *,
         run_id: str,
         step: int,
+        thread_id: str = "",
     ) -> ExecutionOutcome:
         spec = self.registry.get(tool_name)
         if spec is None:
@@ -151,6 +168,7 @@ class PolicyEngine:
 
             approval = self.memory.create_approval(
                 run_id=run_id,
+                thread_id=thread_id,
                 tool_name=spec.name,
                 badge_key=spec.badge_key,
                 risk_tier=tier.value,
@@ -178,6 +196,7 @@ class PolicyEngine:
                 EventType.APPROVAL_REQUESTED,
                 approval_id=approval["id"],
                 run_id=run_id,
+                thread_id=thread_id,
                 tool=spec.name,
                 badge=spec.badge_key,
                 tier=tier.value,
@@ -267,7 +286,13 @@ class PolicyEngine:
             duration_ms=elapsed_ms,
         )
 
-    def approve(self, approval_id: str) -> ExecutionOutcome:
+    def execute_approved(
+        self,
+        approval_id: str,
+        *,
+        edited_args: Optional[dict[str, Any]] = None,
+    ) -> ExecutionOutcome:
+        """Execute a pending approval (with optional edited args) and resolve SQLite/EventBus state."""
         with self._lock:
             row = self.memory.get_approval(approval_id)
             if row is None:
@@ -293,6 +318,43 @@ class PolicyEngine:
                     risk_tier=RiskTier.CONFIRM,
                     summary=f"Tool '{row['tool_name']}' is not registered.",
                 )
+            merged_args = dict(row["args"])
+            if edited_args:
+                merged_args.update(dict(edited_args))
+            clean_args, err = spec.validate_and_clean(merged_args)
+            if err:
+                self.memory.resolve_approval(approval_id, status="failed", resolution_summary=err)
+                audit_id = self.memory.add_audit(
+                    run_id=row["run_id"],
+                    approval_id=approval_id,
+                    tool_name=spec.name,
+                    risk_tier=RiskTier.CONFIRM.value,
+                    status="validation_error",
+                    args=merged_args,
+                    result={"ok": False, "error": err},
+                )
+                self.bus.publish(
+                    EventType.APPROVAL_RESOLVED,
+                    approval_id=approval_id,
+                    decision="failed",
+                    tool=spec.name,
+                    badge=spec.badge_key,
+                    ok=False,
+                    summary=err,
+                    audit_id=audit_id,
+                )
+                self.bus.publish(EventType.STATE_CHANGED, state="error", tool=spec.badge_key, reason=err)
+                self.bus.publish(EventType.MEMORY_UPDATED, table="approvals")
+                return ExecutionOutcome(
+                    status="error",
+                    tool_name=spec.name,
+                    risk_tier=RiskTier.CONFIRM,
+                    summary=err,
+                    llm_payload={"ok": False, "error": err},
+                    audit_id=audit_id,
+                )
+            if edited_args:
+                self.memory.update_approval_args(approval_id, clean_args)
             # Mark in-progress immediately so concurrent clicks cannot double-execute.
             self.memory.resolve_approval(approval_id, status="executing", resolution_summary="Executing approved action...")
 
@@ -304,7 +366,7 @@ class PolicyEngine:
         )
         outcome = self._run_spec(
             spec,
-            dict(row["args"]),
+            clean_args,
             tier=RiskTier.CONFIRM,
             run_id=row["run_id"],
             step=0,
@@ -335,7 +397,18 @@ class PolicyEngine:
         self.bus.publish(EventType.MEMORY_UPDATED, table="approvals")
         return outcome
 
-    def reject(self, approval_id: str, reason: str = "Rejected by user.") -> tuple[bool, str]:
+    def approve(self, approval_id: str, *, edited_args: Optional[dict[str, Any]] = None) -> ExecutionOutcome:
+        row = self.memory.get_approval(approval_id)
+        if row is not None and row["status"] == "pending":
+            tid = str(row.get("thread_id") or "").strip()
+            with self._lock:
+                can_fn = self._can_resume_fn
+                on_approve = self._on_approve_fn
+            if tid and can_fn is not None and on_approve is not None and can_fn(tid, approval_id):
+                return on_approve(approval_id, edited_args=edited_args)
+        return self.execute_approved(approval_id, edited_args=edited_args)
+
+    def reject_local(self, approval_id: str, reason: str = "Rejected by user.") -> tuple[bool, str]:
         with self._lock:
             row = self.memory.get_approval(approval_id)
             if row is None:
@@ -373,6 +446,17 @@ class PolicyEngine:
         )
         self.bus.publish(EventType.MEMORY_UPDATED, table="approvals")
         return True, msg
+
+    def reject(self, approval_id: str, reason: str = "Rejected by user.") -> tuple[bool, str]:
+        row = self.memory.get_approval(approval_id)
+        if row is not None and row["status"] == "pending":
+            tid = str(row.get("thread_id") or "").strip()
+            with self._lock:
+                can_fn = self._can_resume_fn
+                on_reject = self._on_reject_fn
+            if tid and can_fn is not None and on_reject is not None and can_fn(tid, approval_id):
+                return on_reject(approval_id, reason=reason)
+        return self.reject_local(approval_id, reason=reason)
 
     def undo(self, audit_id: str) -> tuple[bool, str]:
         with self._lock:

@@ -24,7 +24,7 @@ from .graph_state import (
 )
 from .llm_adapter import FallbackChatModel
 from .memory import MemoryStore
-from .policy import PolicyEngine
+from .policy import ExecutionOutcome, PolicyEngine
 from .tools import ToolRegistry
 
 
@@ -205,10 +205,88 @@ def build_subgraph_system_prompt(
         fixes_txt = "\n".join(f"- {item}" for item in blocking_fixes)
         parts.append(f"<blocking_fixes>\nResolve these critic findings:\n{fixes_txt}\n</blocking_fixes>")
 
+    last_exec = state.get("last_exec_result") or {}
+    if isinstance(last_exec, Mapping) and str(last_exec.get("status") or "") == "rejected":
+        rej_tool = str(last_exec.get("tool") or "action")
+        rej_reason = str(last_exec.get("summary") or "Rejected by user.")
+        parts.append(
+            f"<rejected_action>\nThe user rejected `{rej_tool}` ({rej_reason}). "
+            "Do NOT re-attempt that tool; summarize the remaining workspace artifacts concisely.\n</rejected_action>"
+        )
+
     running_summary = str(state.get("running_summary") or "").strip()
     if running_summary:
         parts.append(f"<conversation_summary>\n{running_summary}\n</conversation_summary>")
     return "\n\n".join(parts)
+
+
+def extract_artifact_update(
+    tool_name: str,
+    args: dict[str, Any],
+    outcome: ExecutionOutcome,
+    *,
+    run_id: str = "",
+) -> dict[str, dict[str, Any]]:
+    """Build an `_merge_dict`-compatible artifact delta from a completed tool outcome."""
+    if outcome.status != "executed":
+        return {}
+    data = outcome.llm_payload.get("data")
+    if not isinstance(data, dict):
+        return {}
+    note_obj = data.get("note") if isinstance(data.get("note"), dict) else {}
+    path = str(
+        data.get("local_path")
+        or data.get("csv_path")
+        or data.get("output_path")
+        or data.get("md_path")
+        or data.get("file_path")
+        or (args.get("file_path") if tool_name == "moodle_submit_draft" else "")
+        or ""
+    )
+    art_id = str(
+        data.get("note_id")
+        or note_obj.get("id")
+        or data.get("material_id")
+        or data.get("lecture_id")
+        or data.get("artifact_id")
+        or data.get("filename")
+        or ""
+    )
+    key = path or (f"notes/{note_obj.get('title') or art_id}" if note_obj else art_id)
+    if not key:
+        return {}
+    art_status = str(data.get("status") or ("saved" if tool_name in ("notes_save", "flashcards_save") else "executed"))
+    return {
+        key: {
+            "tool": tool_name,
+            "path": path or key,
+            "status": art_status,
+            "course_code": str(args.get("course_code") or note_obj.get("course_code") or ""),
+            "run_id": run_id,
+        }
+    }
+
+
+def extract_last_exec_fields(
+    tool_name: str,
+    outcome: ExecutionOutcome,
+    *,
+    run_id: str,
+) -> dict[str, Any]:
+    """Build a normalized `last_exec_result` dict from an `ExecutionOutcome`."""
+    last_exec: dict[str, Any] = {
+        "run_id": run_id,
+        "tool": tool_name,
+        "status": outcome.status,
+        "summary": outcome.summary,
+        "ok": outcome.llm_payload.get("ok", True),
+    }
+    data = outcome.llm_payload.get("data")
+    if isinstance(data, dict):
+        for key in ("exit_code", "timed_out", "stderr", "passed", "blocking_fixes", "generated_files"):
+            if key in data:
+                last_exec[key] = data[key]
+    return last_exec
 
 
 __all__ = [
@@ -219,6 +297,8 @@ __all__ = [
     "current_turn_messages",
     "emit_step_progress",
     "emit_token_delta",
+    "extract_artifact_update",
+    "extract_last_exec_fields",
     "latest_human_text",
     "message_text",
     "resolve_run_id",

@@ -106,6 +106,7 @@ class SupervisorState(TypedDict):
     undoable_audits: NotRequired[list[str]]
     explicit_assist_mode: NotRequired[str]
     policy_advisory_run_id: NotRequired[str]
+    pending_approval_request: NotRequired[dict[str, Any]]
 
 
 def default_supervisor_state(
@@ -127,6 +128,7 @@ def default_supervisor_state(
         "critique_iter": 0,
         "blocking_fixes": [],
         "pending_approval_id": "",
+        "pending_approval_request": {},
         "tool_steps": 0,
         "status": "",
         "override_reason": "",
@@ -281,7 +283,7 @@ def build_workspace_manifest(
     if notes:
         lines.append("recent_notes: " + "; ".join(f"{n['course_code']}:{n['title']} ({n['id']})" for n in notes))
     if lectures:
-        lines.append("recent_lectures: " + "; ".join(f"{l['course_code']}:{l['title']} ({l['id']})" for l in lectures))
+        lines.append("recent_lectures: " + "; ".join(f"{lec['course_code']}:{lec['title']} ({lec['id']})" for lec in lectures))
     if pending_approvals:
         lines.append(
             "pending_approvals: "

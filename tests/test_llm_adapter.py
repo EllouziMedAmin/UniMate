@@ -25,7 +25,6 @@ from core.llm import (
     LLMResponse,
     ToolCall,
     UnconfiguredProvider,
-    build_llm_provider,
 )
 from core.llm_adapter import FallbackChatModel, build_chat_model
 from core.memory import MemoryStore
@@ -80,7 +79,7 @@ class _OkProvider(LLMProvider):
 
     def generate(self, system_prompt: str, messages: list[LLMMessage], registry: ToolRegistry, *, allow_tools: bool = True) -> LLMResponse:
         self.calls += 1
-        return LLMResponse(text=f"{self._reply}:{pid}:{mid}" if False else f"{self._reply} ({self.provider_id}:{self.model_name})", provider_used=self.provider_id, model_used=self.model_name)
+        return LLMResponse(text=f"{self._reply} ({self.provider_id}:{self.model_name})", provider_used=self.provider_id, model_used=self.model_name)
 
 
 def _sample_registry() -> ToolRegistry:

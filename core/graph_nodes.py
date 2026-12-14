@@ -28,11 +28,14 @@ from .graph_common import (
     build_subgraph_system_prompt,
     emit_step_progress,
     emit_token_delta,
+    extract_artifact_update,
+    extract_last_exec_fields,
     latest_human_text,
     message_text,
     resolve_run_id,
     resolve_thread_id,
 )
+from .graph_hitl import build_approval_gate_node, pending_tool_calls_remaining
 from .graph_memory import summarization_node, trim_for_context
 from .graph_state import (
     SUBGRAPH_TOOLS,
@@ -43,7 +46,7 @@ from .graph_state import (
     default_supervisor_state,
 )
 from .memory import MemoryStore
-from .policy import ExecutionOutcome
+from .policy_guard import build_confirm_interrupt_payload
 
 _LECTURE_KEYWORDS = (
     "lecture", "recording", "record ", "start notes", "stop notes", "save note",
@@ -101,53 +104,21 @@ def _detect_active_course(prompt_text: str, memory: MemoryStore, current: str) -
 
 def _current_turn_seen_calls(messages: list[BaseMessage]) -> set[str]:
     last_human = -1
+    last_ai_with_calls = -1
     for idx, msg in enumerate(messages):
         if isinstance(msg, HumanMessage) or getattr(msg, "type", "") == "human":
             last_human = idx
+            last_ai_with_calls = -1
+        elif (isinstance(msg, AIMessage) or getattr(msg, "type", "") == "ai") and getattr(msg, "tool_calls", None):
+            last_ai_with_calls = idx
+    end_idx = last_ai_with_calls if last_ai_with_calls > last_human else len(messages)
     seen: set[str] = set()
-    for msg in messages[last_human + 1 :]:
+    for msg in messages[last_human + 1 : end_idx]:
         if isinstance(msg, AIMessage) or getattr(msg, "type", "") == "ai":
             for tc in getattr(msg, "tool_calls", None) or []:
                 sig = f"{tc['name']}:{json.dumps(tc.get('args') or {}, sort_keys=True, ensure_ascii=False)}"
                 seen.add(sig)
     return seen
-
-
-def _extract_artifact_update(tool_name: str, args: dict[str, Any], outcome: ExecutionOutcome, *, run_id: str = "") -> dict[str, dict[str, Any]]:
-    if outcome.status != "executed":
-        return {}
-    data = outcome.llm_payload.get("data")
-    if not isinstance(data, dict):
-        return {}
-    note_obj = data.get("note") if isinstance(data.get("note"), dict) else {}
-    path = str(
-        data.get("local_path")
-        or data.get("csv_path")
-        or data.get("output_path")
-        or data.get("md_path")
-        or data.get("file_path")
-        or ""
-    )
-    art_id = str(
-        data.get("note_id")
-        or note_obj.get("id")
-        or data.get("material_id")
-        or data.get("lecture_id")
-        or data.get("artifact_id")
-        or ""
-    )
-    key = path or (f"notes/{note_obj.get('title') or art_id}" if note_obj else art_id)
-    if not key:
-        return {}
-    return {
-        key: {
-            "tool": tool_name,
-            "path": path or key,
-            "status": "saved" if tool_name in ("notes_save", "flashcards_save") else "executed",
-            "course_code": str(args.get("course_code") or note_obj.get("course_code") or ""),
-            "run_id": run_id,
-        }
-    }
 
 
 def _resolve_turn_assist_mode(
@@ -219,6 +190,7 @@ def build_prepare_node(ctx: GraphNodeContext) -> Callable[[SupervisorState, Runn
             "critique_iter": 0,
             "blocking_fixes": [],
             "pending_approval_id": "",
+            "pending_approval_request": {},
             "status": "running",
             "undoable_audits": [],
         }
@@ -267,6 +239,10 @@ def build_route_node(ctx: GraphNodeContext) -> Callable[[SupervisorState, Runnab
 
 def _make_agent_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[[SupervisorState, RunnableConfig], dict[str, Any]]:
     def agent_node(state: SupervisorState, config: RunnableConfig) -> dict[str, Any]:
+        cancel_event = (config.get("configurable") or {}).get("cancel_event")
+        if cancel_event is not None and cancel_event.is_set():
+            return {"status": "cancelled", "messages": [AIMessage(content="Run cancelled.")]}
+
         run_id = resolve_run_id(state, config)
         step_num = int(state.get("tool_steps") or 0) + 1
         critique_iter = int(state.get("critique_iter") or 0)
@@ -299,7 +275,11 @@ def _make_agent_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[[
             )
         sys_prompt = build_subgraph_system_prompt(scope_name, ctx.config, state, manifest)
         trimmed = trim_for_context(list(state.get("messages") or []))
-        chunks = list(bound.stream([SystemMessage(content=sys_prompt), *trimmed]))
+        chunks = []
+        for chunk in bound.stream([SystemMessage(content=sys_prompt), *trimmed]):
+            if cancel_event is not None and cancel_event.is_set():
+                return {"status": "cancelled", "messages": [AIMessage(content="Run cancelled.")]}
+            chunks.append(chunk)
         ai_msg = accumulate_stream_chunks(chunks, bus=ctx.bus, run_id=run_id)
         return {"messages": [ai_msg]}
 
@@ -313,9 +293,8 @@ def _make_tools_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[[
         run_id = resolve_run_id(state, config)
         thread_id = resolve_thread_id(state, config)
         messages = list(state.get("messages") or [])
-        last_msg = messages[-1] if messages else None
-        tool_calls = list(getattr(last_msg, "tool_calls", None) or [])
-        prior_seen = _current_turn_seen_calls(messages[:-1])
+        tool_calls = pending_tool_calls_remaining(messages)
+        prior_seen = _current_turn_seen_calls(messages)
         next_step = int(state.get("tool_steps") or 0) + 1
         call_names = ", ".join(str(tc.get("name") or "") for tc in tool_calls)
         emit_step_progress(ctx.bus, run_id=run_id, node=f"{scope_name}.tools", label=f"Running {call_names}...", iter_num=next_step)
@@ -324,6 +303,7 @@ def _make_tools_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[[
         out_messages: list[ToolMessage] = []
         active_assign_id = str(state.get("active_assign_id") or "")
         pending_approval_id = str(state.get("pending_approval_id") or "")
+        pending_approval_request: dict[str, Any] = dict(state.get("pending_approval_request") or {})
         undoable = list(state.get("undoable_audits") or [])
         artifact_delta: dict[str, dict[str, Any]] = {}
         last_exec: dict[str, Any] = {}
@@ -354,21 +334,51 @@ def _make_tools_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[[
                 continue
             prior_seen.add(sig)
 
-            outcome = ctx.policy.execute_or_queue(tc_name, tc_args, run_id=run_id, step=next_step)
-            last_exec = {"run_id": run_id, "tool": tc_name, "status": outcome.status, "summary": outcome.summary, "ok": outcome.llm_payload.get("ok", True)}
+            outcome = ctx.policy.execute_or_queue(
+                tc_name,
+                tc_args,
+                run_id=run_id,
+                step=next_step,
+                thread_id=thread_id,
+            )
+            last_exec = extract_last_exec_fields(tc_name, outcome, run_id=run_id)
             data = outcome.llm_payload.get("data")
-            if isinstance(data, dict):
-                for key in ("exit_code", "timed_out", "stderr", "passed", "blocking_fixes", "generated_files"):
-                    if key in data:
-                        last_exec[key] = data[key]
-                if isinstance(data.get("rubric"), list):
-                    rubric_update = list(data["rubric"])
+            if isinstance(data, dict) and isinstance(data.get("rubric"), list):
+                rubric_update = list(data["rubric"])
 
-            if outcome.approval is not None:
-                pending_approval_id = str(outcome.approval["id"])
+            if outcome.status == "pending_approval" and outcome.approval is not None:
+                apr = outcome.approval
+                pending_approval_id = str(apr["id"])
+                intr_payload = build_confirm_interrupt_payload(
+                    apr,
+                    tc_id=tc_id,
+                    step=next_step,
+                    thread_id=thread_id,
+                    route=scope_name,
+                )
+                pending_approval_request = {
+                    "approval_id": pending_approval_id,
+                    "tc_id": tc_id,
+                    "tool_name": tc_name,
+                    "args": dict(apr.get("args") or tc_args),
+                    "title": str(apr.get("title") or ""),
+                    "summary": str(apr.get("summary") or ""),
+                    "approve_label": str(apr.get("approve_label") or "Approve"),
+                    "step": next_step,
+                    "interrupt_payload": intr_payload,
+                }
+                emit_step_progress(
+                    ctx.bus,
+                    run_id=run_id,
+                    node=f"{scope_name}.approval_gate",
+                    label=f"Awaiting confirmation: {pending_approval_request['title'] or tc_name}",
+                    iter_num=next_step,
+                )
+                break
+
             if outcome.undoable and outcome.audit_id:
                 undoable.append(outcome.audit_id)
-            artifact_delta.update(_extract_artifact_update(tc_name, tc_args, outcome, run_id=run_id))
+            artifact_delta.update(extract_artifact_update(tc_name, tc_args, outcome, run_id=run_id))
 
             serialized = json.dumps(outcome.llm_payload, ensure_ascii=False)
             scanned_texts.append(serialized)
@@ -380,6 +390,7 @@ def _make_tools_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[[
             "last_exec_result": last_exec,
             "active_assign_id": active_assign_id,
             "pending_approval_id": pending_approval_id,
+            "pending_approval_request": pending_approval_request,
             "undoable_audits": undoable,
         }
         if artifact_delta:
@@ -437,6 +448,8 @@ def _make_wrapup_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[
 
 def _make_route_after_agent(ctx: GraphNodeContext) -> Callable[[SupervisorState], str]:
     def route_after_agent(state: SupervisorState) -> str:
+        if state.get("status") == "cancelled":
+            return "end"
         messages = state.get("messages") or []
         last = messages[-1] if messages else None
         has_calls = bool(getattr(last, "tool_calls", None))
@@ -449,6 +462,16 @@ def _make_route_after_agent(ctx: GraphNodeContext) -> Callable[[SupervisorState]
     return route_after_agent
 
 
+def _route_after_tools(state: SupervisorState) -> str:
+    return "approval_gate" if str(state.get("pending_approval_id") or "").strip() else "agent"
+
+
+def _route_after_approval_gate(state: SupervisorState) -> str:
+    if pending_tool_calls_remaining(list(state.get("messages") or [])):
+        return "tools"
+    return "agent"
+
+
 def build_scoped_subgraph(scope_name: RouteName, ctx: GraphNodeContext) -> CompiledStateGraph:
     """Build a tool-scoped ReAct subgraph (`course`, `assignment`, or `lecture`)."""
     if scope_name == "assignment":
@@ -457,16 +480,18 @@ def build_scoped_subgraph(scope_name: RouteName, ctx: GraphNodeContext) -> Compi
     builder = StateGraph(SupervisorState)
     builder.add_node("agent", _make_agent_node(scope_name, ctx))
     builder.add_node("tools", _make_tools_node(scope_name, ctx))
+    builder.add_node("approval_gate", build_approval_gate_node(scope_name, ctx))
     builder.add_node("wrapup", _make_wrapup_node(scope_name, ctx))
     builder.add_edge(START, "agent")
     builder.add_conditional_edges("agent", _make_route_after_agent(ctx), {"tools": "tools", "wrapup": "wrapup", "end": END})
-    builder.add_edge("tools", "agent")
+    builder.add_conditional_edges("tools", _route_after_tools, {"approval_gate": "approval_gate", "agent": "agent"})
+    builder.add_conditional_edges("approval_gate", _route_after_approval_gate, {"tools": "tools", "agent": "agent"})
     builder.add_edge("wrapup", END)
     return builder.compile()
 
 
 def build_assignment_subgraph(ctx: GraphNodeContext) -> CompiledStateGraph:
-    """Build Assignment subgraph: policy_scanner -> executor <-> tools -> rubric_critic -> socratic_debrief."""
+    """Build Assignment subgraph: policy_scanner -> executor <-> tools <-> approval_gate -> rubric_critic -> socratic_debrief."""
     def route_after_critic(state: SupervisorState) -> str:
         messages = state.get("messages") or []
         last = messages[-1] if messages else None
@@ -476,10 +501,16 @@ def build_assignment_subgraph(ctx: GraphNodeContext) -> CompiledStateGraph:
             return "debrief"
         return "end"
 
+    def route_after_assign_agent(state: SupervisorState) -> str:
+        if state.get("status") == "cancelled":
+            return "cancelled"
+        return _make_route_after_agent(ctx)(state)
+
     builder = StateGraph(SupervisorState)
     builder.add_node("policy_scanner", build_policy_scanner_node(ctx))
     builder.add_node("agent", _make_agent_node("assignment", ctx))
     builder.add_node("tools", _make_tools_node("assignment", ctx))
+    builder.add_node("approval_gate", build_approval_gate_node("assignment", ctx))
     builder.add_node("wrapup", _make_wrapup_node("assignment", ctx))
     builder.add_node("rubric_critic", build_rubric_critic_node(ctx))
     builder.add_node("socratic_debrief", build_socratic_debrief_node(ctx))
@@ -488,10 +519,11 @@ def build_assignment_subgraph(ctx: GraphNodeContext) -> CompiledStateGraph:
     builder.add_edge("policy_scanner", "agent")
     builder.add_conditional_edges(
         "agent",
-        _make_route_after_agent(ctx),
-        {"tools": "tools", "wrapup": "wrapup", "end": "rubric_critic"},
+        route_after_assign_agent,
+        {"tools": "tools", "wrapup": "wrapup", "end": "rubric_critic", "cancelled": END},
     )
-    builder.add_edge("tools", "agent")
+    builder.add_conditional_edges("tools", _route_after_tools, {"approval_gate": "approval_gate", "agent": "agent"})
+    builder.add_conditional_edges("approval_gate", _route_after_approval_gate, {"tools": "tools", "agent": "agent"})
     builder.add_edge("wrapup", END)
     builder.add_conditional_edges(
         "rubric_critic",

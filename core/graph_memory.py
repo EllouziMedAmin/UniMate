@@ -212,7 +212,7 @@ def summarization_node(
     evicted = [
         m
         for m in messages
-        if (getattr(m, "id", None) is not None and getattr(m, "id") not in kept_ids)
+        if (getattr(m, "id", None) is not None and m.id not in kept_ids)
         or (getattr(m, "id", None) is None and id(m) not in kept_obj_ids)
     ]
     if not evicted:
