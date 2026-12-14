@@ -1,10 +1,10 @@
-"""Standalone CLI smoke & interactive verification script for Ticket 01.
+"""Standalone CLI smoke & interactive verification for FallbackChatModel, EventBus, and SQLite contracts.
 
 Usage:
-  .venv/bin/python tests/verify_ticket01.py
-  .venv/bin/python tests/verify_ticket01.py --prompt "Search my notes for gradient descent"
-  .venv/bin/python tests/verify_ticket01.py --live --prompt "List my Moodle deadlines"
-  .venv/bin/python tests/verify_ticket01.py --live --interactive
+  .venv/bin/python tests/verify_llm_adapter_contracts.py
+  .venv/bin/python tests/verify_llm_adapter_contracts.py --prompt "Search my notes for gradient descent"
+  .venv/bin/python tests/verify_llm_adapter_contracts.py --live --prompt "List my Moodle deadlines"
+  .venv/bin/python tests/verify_llm_adapter_contracts.py --live --interactive
 """
 
 from __future__ import annotations
@@ -84,7 +84,7 @@ def _build_env(tmp_dir: Path, *, live: bool) -> tuple[MemoryStore, EventBus, Too
         cfg = UniMateConfig(
             root_dir=ROOT,
             data_dir=tmp_dir,
-            db_path=tmp_dir / "verify_t01.db",
+            db_path=tmp_dir / "verify_contracts.db",
             provider="unconfigured",
         )
         mem = MemoryStore(cfg.db_path)
@@ -170,7 +170,9 @@ def _print_schema_and_events(mem: MemoryStore, bus: EventBus) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify Ticket 01 via CLI (offline or live .env).")
+    parser = argparse.ArgumentParser(
+        description="Verify FallbackChatModel, tool binding, EventBus, and SQLite schema contracts via CLI."
+    )
     parser.add_argument("--live", action="store_true", help="Use real .env LLM provider and data/unimate.db.")
     parser.add_argument("--prompt", type=str, default="", help="Run a single prompt through FallbackChatModel + tools.")
     parser.add_argument("--interactive", action="store_true", help="Start an interactive CLI chat REPL.")
