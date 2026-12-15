@@ -22,7 +22,8 @@ credentials*.json
 token*.json
 
 # Local data, SQLite memory & downloaded models
-data/
+data/*
+!data/mcp_servers.example.json
 models/
 *.db
 *.sqlite
@@ -39,8 +40,7 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Agent Documentation,Skills & MCP configuration
+# Agent Documentation, Skills & MCP configuration
 .agents/
-docs/
 AGENTS.md
 HANDOVER.md

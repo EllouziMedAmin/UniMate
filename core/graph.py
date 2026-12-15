@@ -12,7 +12,11 @@ from typing import Any, Literal, Optional
 
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
-from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.checkpoint.memory import MemorySaver
+try:
+    from langgraph.checkpoint.sqlite import SqliteSaver
+except ImportError:  # pragma: no cover - optional fallback when sqlite checkpointer is not installed
+    SqliteSaver = None  # type: ignore[assignment,misc]
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
@@ -83,8 +87,10 @@ __all__ = [
 
 def create_sqlite_checkpointer(
     checkpoint_db_path: Path | str,
-) -> tuple[SqliteSaver, sqlite3.Connection]:
-    """Open and initialize a thread-safe `SqliteSaver` for LangGraph checkpoints."""
+) -> tuple[BaseCheckpointSaver, Optional[sqlite3.Connection]]:
+    """Open and initialize a thread-safe `SqliteSaver` (or `MemorySaver` fallback) for LangGraph."""
+    if SqliteSaver is None:
+        return MemorySaver(), None
     db_str = str(checkpoint_db_path)
     if db_str != ":memory:":
         Path(db_str).parent.mkdir(parents=True, exist_ok=True)
