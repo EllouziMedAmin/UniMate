@@ -1,0 +1,30 @@
+UniMate Non-Commercial License
+
+Copyright (c) 2026 Ellouzi Mohamed Amine, Youssef Larbi, Wang Jingkai, Liu Runzhou, Mehdi Askri
+All rights reserved.
+
+1. Permitted Non-Commercial Use
+Permission is hereby granted, free of charge, to any person obtaining a copy of this
+software and associated documentation files (the "Software") to view, copy, run,
+modify, and evaluate the Software strictly for personal, educational, academic,
+research, or competition evaluation purposes, provided that the above copyright
+notice and this permission notice appear in all copies or substantial portions of
+the Software.
+
+2. No Commercial Use
+You may NOT use, copy, modify, merge, publish, distribute, sublicense, sell, or
+incorporate the Software (in whole or in part) for any commercial purpose,
+commercial product, paid service, or revenue-generating activity without prior
+written permission from the copyright holders.
+
+3. Third-Party Open-Source Components
+This Software integrates third-party open-source libraries and adapted components
+(including MIT-licensed patterns from mehdiaskri/moodle-copilot and components from
+EllouziMedAmin/Eloquent), which remain subject to their respective original licenses.
+
+4. Disclaimer of Warranty
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM, OUT OF,
+OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
