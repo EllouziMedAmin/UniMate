@@ -406,8 +406,10 @@ def build_capture_tools(
         ToolSpec(
             name="paste_to_active_window",
             description=(
-                "Paste a drafted answer, rewrite, or form response directly into the user's active external "
-                "application/browser input field (CONFIRM-gated so the user approves before pasting)."
+                "Paste a drafted email reply, rewrite, or form response directly into the user's active external "
+                "application/browser input field (CONFIRM-gated so the user can click their Reply/input box and "
+                "approve before pasting). Pass ONLY the clean ready-to-send plain text in 'text' (no intro chatter "
+                "or markdown fences)."
             ),
             parameters={
                 "type": "object",

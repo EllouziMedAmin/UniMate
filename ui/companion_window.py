@@ -549,6 +549,7 @@ class _SpeechBubble(QWidget):
         on_dismiss: Callable[[str, str, dict[str, Any]], None],
         on_open_chat: Optional[Callable[[], None]] = None,
         on_stop_tts: Optional[Callable[[], None]] = None,
+        on_hover_enter: Optional[Callable[[], None]] = None,
     ):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -558,6 +559,7 @@ class _SpeechBubble(QWidget):
         self._on_dismiss = on_dismiss
         self._open_chat_cb = on_open_chat
         self._on_stop_tts = on_stop_tts
+        self._on_hover_enter = on_hover_enter
         self._open_chat_enabled = False
         self._truncated_open_chat = False
         self._tts_speaking = False
@@ -762,6 +764,8 @@ class _SpeechBubble(QWidget):
         super().enterEvent(e)
         self._hovered = True
         self._auto_hide.stop()
+        if self._on_hover_enter is not None:
+            self._on_hover_enter()
 
     def leaveEvent(self, e):
         super().leaveEvent(e)
@@ -2046,6 +2050,11 @@ class MascotWindow(QWidget):
             on_dismiss=self._on_bubble_reject,
             on_open_chat=lambda: self._open_drawer_tab("chat"),
             on_stop_tts=self.stop_speaking,
+            on_hover_enter=lambda: (
+                self.runtime.record_external_window()
+                if self.runtime is not None and hasattr(self.runtime, "record_external_window")
+                else None
+            ),
         )
         self.drawer = _CompanionDrawer(self)
 
