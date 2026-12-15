@@ -44,3 +44,7 @@ Thumbs.db
 .agents/
 AGENTS.md
 HANDOVER.md
+HANDOFF.md
+
+# Local pitch deck build artifacts (PPTX/PDF/PNGs)
+presentation/
