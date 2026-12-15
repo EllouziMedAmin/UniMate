@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from PySide6.QtCore import QPoint, QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QGuiApplication,
@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 from core.audio import AUDIO_SOURCES, list_input_devices, list_loopback_devices, loopback_available
 from core.events import Event, EventType
 from core.lecture import format_mmss
+from core.notifications import strip_markdown_for_plain
 from core.profile import (
     ASSIST_MODES,
     CITATION_STYLES,
@@ -59,7 +60,7 @@ from core.voice_commands import find_gtcrn_model
 
 from .mascot_canvas import MascotCanvas
 from .qt_bridge import QtEventBridge
-from .rich_text import render_markdown_latex_html
+from .rich_text import render_markdown_latex_html, render_notification_html
 from .states import MascotState, THEMES, TOOL_BADGES
 from .assignments_panel import AssignmentsPage
 from .dashboard_panel import DashboardPage
@@ -300,6 +301,7 @@ class _SpeechBubble(QWidget):
         self,
         on_approve: Callable[[str, str, dict[str, Any]], None],
         on_dismiss: Callable[[str, str, dict[str, Any]], None],
+        on_open_chat: Optional[Callable[[], None]] = None,
     ):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -307,6 +309,11 @@ class _SpeechBubble(QWidget):
         self.setStyleSheet(GLASS_STYLE)
         self._on_approve = on_approve
         self._on_dismiss = on_dismiss
+        self._open_chat_cb = on_open_chat
+        self._open_chat_enabled = False
+        self._raw_body = ""
+        self._auto_hide_ms = 0
+        self._hovered = False
         self._action_id = ""
         self._action_kind = "approval"
         self._action_meta: dict[str, Any] = {}
@@ -329,10 +336,37 @@ class _SpeechBubble(QWidget):
         hdr.addWidget(btn_x, 0, Qt.AlignTop)
         lay.addLayout(hdr)
 
+        self._body_scroll = QScrollArea()
+        self._body_scroll.setWidgetResizable(True)
+        self._body_scroll.setFrameShape(QFrame.NoFrame)
+        self._body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._body_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._body_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            " QScrollArea > QWidget > QWidget { background: transparent; }"
+        )
+        self._body_scroll.viewport().setStyleSheet("background: transparent;")
+        self._body_scroll.viewport().installEventFilter(self)
+
         self.lbl_body = QLabel("")
+        self.lbl_body.setTextFormat(Qt.RichText)
         self.lbl_body.setWordWrap(True)
-        self.lbl_body.setMaximumWidth(252)
-        lay.addWidget(self.lbl_body)
+        self.lbl_body.setTextInteractionFlags(Qt.NoTextInteraction)
+        self.lbl_body.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self._body_scroll.setWidget(self.lbl_body)
+        lay.addWidget(self._body_scroll)
+
+        self.open_row = QWidget()
+        or_lay = QHBoxLayout(self.open_row)
+        or_lay.setContentsMargins(0, 0, 0, 0)
+        or_lay.setSpacing(6)
+        self.btn_open = QPushButton("Read full reply", objectName="smallBtn")
+        self.btn_open.setCursor(Qt.PointingHandCursor)
+        self.btn_open.clicked.connect(self._open_chat_clicked)
+        or_lay.addWidget(self.btn_open)
+        or_lay.addStretch(1)
+        self.open_row.hide()
+        lay.addWidget(self.open_row)
 
         self.btn_row = QWidget()
         br = QHBoxLayout(self.btn_row)
@@ -365,11 +399,17 @@ class _SpeechBubble(QWidget):
         approve_label: str = "Approve",
         reject_label: str = "Reject",
         tag_tone: str = "",
+        open_chat: bool = False,
+        truncated: bool = False,
     ):
         self._auto_hide.stop()
         self._action_id = action_id
         self._action_kind = action_kind
         self._action_meta = dict(action_meta or {})
+        self._raw_body = body or ""
+        self._auto_hide_ms = int(auto_hide_ms)
+        self._open_chat_enabled = bool(open_chat and not action_id and self._open_chat_cb is not None)
+
         self.lbl_tag.setText(tag)
         tone = tag_tone or ("badgeRev" if (action_id and action_kind == "lecture_prompt") else ("badgeWarn" if action_id else "badge"))
         self.lbl_tag.setObjectName(tone)
@@ -378,17 +418,85 @@ class _SpeechBubble(QWidget):
         self.lbl_tag.setVisible(bool(tag))
         self.lbl_title.setText(title)
         self.lbl_title.setVisible(bool(title))
-        self.lbl_body.setText(body)
-        self.lbl_body.setVisible(bool(body))
+
+        visible_len = len(strip_markdown_for_plain(self._raw_body))
+        bubble_w = 340 if (action_id or truncated or ("\n" in self._raw_body) or visible_len > 48 or len(title) > 26) else 244
+
+        body_html = render_notification_html(self._raw_body, max_math_w=bubble_w - 58) if self._raw_body.strip() else ""
+        self.lbl_body.setMinimumSize(0, 0)
+        self.lbl_body.setMaximumSize(16777215, 16777215)
+        self.lbl_body.setText(body_html)
+        self._body_scroll.setVisible(bool(body_html))
+        self._body_scroll.viewport().setCursor(Qt.PointingHandCursor if self._open_chat_enabled else Qt.ArrowCursor)
+
+        self.open_row.setVisible(bool(truncated and self._open_chat_enabled and not action_id))
         self.btn_ok.setText(_esc_btn(approve_label or "Approve"))
         self.btn_no.setText(_esc_btn(reject_label or "Reject"))
         self.btn_row.setVisible(bool(action_id))
-        self.setFixedWidth(290 if (action_id or len(body) > 52) else 228)
-        self.adjustSize()
+
+        content_w = bubble_w - 34
+        if body_html:
+            inner_w = content_w - 4
+            self.lbl_body.setFixedWidth(inner_w)
+            self.lbl_body.adjustSize()
+            doc_h = self.lbl_body.heightForWidth(inner_w)
+            if doc_h <= 0:
+                doc_h = self.lbl_body.sizeHint().height()
+            needed_h = max(18, doc_h + 6)
+            max_body_h = 210
+            if needed_h > max_body_h:
+                inner_w = content_w - 12
+                self.lbl_body.setFixedWidth(inner_w)
+                self.lbl_body.adjustSize()
+                doc_h = max(doc_h, self.lbl_body.heightForWidth(inner_w))
+                self.lbl_body.setMinimumHeight(doc_h + 6)
+                self._body_scroll.setFixedHeight(max_body_h)
+                self._body_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+            else:
+                self.lbl_body.setMinimumHeight(doc_h + 4)
+                self._body_scroll.setFixedHeight(needed_h)
+                self._body_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            self._body_scroll.verticalScrollBar().setValue(0)
+
+        self.setFixedWidth(bubble_w)
+        self.layout().activate()
+        target_h = max(44, self.sizeHint().height())
+        self.setFixedHeight(target_h)
         self.show()
         self.raise_()
-        if auto_hide_ms > 0 and not action_id:
-            self._auto_hide.start(auto_hide_ms)
+        if self._auto_hide_ms > 0 and not action_id and not self._hovered:
+            self._auto_hide.start(self._auto_hide_ms)
+
+    def _open_chat_clicked(self):
+        self._auto_hide.stop()
+        self.hide()
+        if self._open_chat_cb is not None:
+            self._open_chat_cb()
+
+    def eventFilter(self, obj, ev):
+        if obj is self._body_scroll.viewport() and ev.type() == QEvent.MouseButtonRelease:
+            if ev.button() == Qt.LeftButton and self._open_chat_enabled and not self._action_id:
+                self._open_chat_clicked()
+                return True
+        return super().eventFilter(obj, ev)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self._open_chat_enabled and not self._action_id:
+            self._open_chat_clicked()
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+    def enterEvent(self, e):
+        super().enterEvent(e)
+        self._hovered = True
+        self._auto_hide.stop()
+
+    def leaveEvent(self, e):
+        super().leaveEvent(e)
+        self._hovered = False
+        if self._auto_hide_ms > 0 and not self._action_id and self.isVisible():
+            self._auto_hide.start(min(self._auto_hide_ms, 2600))
 
     def _approve_clicked(self):
         aid, kind, meta = self._action_id, self._action_kind, dict(self._action_meta)
@@ -1326,7 +1434,11 @@ class MascotWindow(QWidget):
                 "sleep": self.toggle_sleep,
             },
         )
-        self.bubble = _SpeechBubble(on_approve=self._on_bubble_accept, on_dismiss=self._on_bubble_reject)
+        self.bubble = _SpeechBubble(
+            on_approve=self._on_bubble_accept,
+            on_dismiss=self._on_bubble_reject,
+            on_open_chat=lambda: self._open_drawer_tab("chat"),
+        )
         self.drawer = _CompanionDrawer(self)
 
         self._last_tick = time.perf_counter()
@@ -1578,6 +1690,8 @@ class MascotWindow(QWidget):
                 action_id=aid,
                 action_kind="approval",
                 approve_label=str(p.get("approve_label", "Approve")),
+                open_chat=bool(p.get("open_chat", False)),
+                truncated=bool(p.get("truncated", False)),
             )
 
         elif et == EventType.MEMORY_UPDATED:
@@ -1605,7 +1719,7 @@ class MascotWindow(QWidget):
                 reject_label=labels[1],
             )
             if self.tray is not None and self.tray.supportsMessages():
-                self.tray.showMessage(f"{APP_NAME}: {title}", body, QSystemTrayIcon.Information, 10000)
+                self.tray.showMessage(f"{APP_NAME}: {title}", strip_markdown_for_plain(body), QSystemTrayIcon.Information, 10000)
 
         elif et == EventType.RUN_ERROR:
             self.drawer.add_chat_message("assistant", f"Error: {p.get('error', 'Something went wrong.')}")

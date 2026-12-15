@@ -34,6 +34,7 @@ from .llm import LLMProvider, build_llm_provider
 from .mcp_client import MCPManager
 from .memory import MemoryStore
 from .moodle import MoodleService
+from .notifications import build_turn_notification, format_notification_preview
 from .policy import ExecutionOutcome, PolicyEngine
 from .profile import PREF_GRAB, PREF_GTCRN, get_flag
 from .retrieval import hybrid_search_mode
@@ -150,11 +151,12 @@ class AgentRuntime:
                 meta={"error": True, "thread_id": turn.thread_id},
             )
             self.bus.publish(EventType.STATE_CHANGED, state="error", tool="", reason="Error")
+            err_body, _ = format_notification_preview(turn.error or turn.reply, max_chars=180, max_lines=3)
             self.bus.publish(
                 EventType.BUBBLE_NOTICE,
                 tag="",
                 title="Couldn't complete that",
-                body=(turn.error or turn.reply)[:140],
+                body=err_body or "Something went wrong.",
                 auto_hide_ms=4500,
                 approval_id="",
                 approve_label="",
@@ -211,16 +213,18 @@ class AgentRuntime:
                 approve_label=first["approve_label"],
             )
         elif turn.status in ("completed", "max_steps"):
-            short_body = turn.reply.splitlines()[0][:130] if turn.reply else "Done."
+            note = build_turn_notification(turn.reply)
             self.bus.publish(EventType.STATE_CHANGED, state="happy", tool="", reason="Done")
             self.bus.publish(
                 EventType.BUBBLE_NOTICE,
                 tag="",
-                title="UniMate",
-                body=short_body,
-                auto_hide_ms=4200,
+                title=note["title"],
+                body=note["body"],
+                auto_hide_ms=7000 if note["truncated"] else 5000,
                 approval_id="",
                 approve_label="",
+                open_chat=True,
+                truncated=note["truncated"],
             )
             tts_mode = str(self.memory.get_pref("tts_mode", "voice_only") or "voice_only")
             if tts_mode == "always" or (tts_mode == "voice_only" and self._last_prompt_was_voice):

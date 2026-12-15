@@ -137,6 +137,42 @@ a { color: #38bdf8; text-decoration: none; }
 </style>
 """.strip()
 
+_BUBBLE_CSS = """
+<style>
+body { color: #e4e4e7; font-family: "Segoe UI", sans-serif; font-size: 8.5pt; }
+p { margin: 2px 0; }
+ul, ol { margin: 2px 0 2px 15px; padding-left: 0; }
+li { margin: 1px 0; }
+strong, b { color: #ffffff; }
+h1, h2, h3, h4 { color: #ffffff; margin: 3px 0 2px 0; font-weight: 600; font-size: 8.8pt; }
+code {
+    font-family: "Consolas", "Courier New", monospace;
+    font-size: 8.0pt;
+    background-color: #1e293b;
+    color: #93c5fd;
+    padding: 0 3px;
+}
+pre {
+    font-family: "Consolas", "Courier New", monospace;
+    font-size: 7.9pt;
+    background-color: #111827;
+    color: #e2e8f0;
+    border: 1px solid #2b3446;
+    padding: 4px 6px;
+    margin: 3px 0;
+    white-space: pre-wrap;
+}
+pre code { background-color: transparent; color: #e2e8f0; padding: 0; }
+blockquote {
+    margin: 3px 0;
+    padding: 1px 0 1px 7px;
+    border-left: 2px solid #38bdf8;
+    color: #cbd5e1;
+}
+a { color: #38bdf8; text-decoration: none; }
+</style>
+""".strip()
+
 
 def _normalize_latex_for_mathtext(formula: str) -> str:
     """Adapt common LaTeX macros into matplotlib mathtext-compatible syntax."""
@@ -206,7 +242,7 @@ def _png_dimensions(png_bytes: bytes) -> tuple[int, int]:
 
 
 @functools.lru_cache(maxsize=256)
-def render_latex_to_data_uri(formula: str, *, display: bool = False) -> tuple[Optional[str], int, int]:
+def render_latex_to_data_uri(formula: str, *, display: bool = False, max_w: int = 305) -> tuple[Optional[str], int, int]:
     """Render a LaTeX math expression to a cached PNG data URI and logical display size."""
     normalized = _normalize_latex_for_mathtext(formula)
     if not normalized:
@@ -232,14 +268,14 @@ def render_latex_to_data_uri(formula: str, *, display: bool = False) -> tuple[Op
         )
         png_bytes = buf.getvalue()
         px_w, px_h = _png_dimensions(png_bytes)
-        # Scale down from 144 DPI to ~96 DPI logical pixels while capping width to fit drawer cards.
+        # Scale down from 144 DPI to ~96 DPI logical pixels while capping width to fit cards/bubbles.
         scale = 96.0 / dpi
         log_w = max(1, int(round(px_w * scale))) if px_w else 0
         log_h = max(1, int(round(px_h * scale))) if px_h else 0
-        max_w = 305
-        if log_w > max_w and log_h > 0:
-            ratio = max_w / log_w
-            log_w = max_w
+        cap_w = max(80, int(max_w))
+        if log_w > cap_w and log_h > 0:
+            ratio = cap_w / log_w
+            log_w = cap_w
             log_h = max(1, int(round(log_h * ratio)))
         uri = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
         return uri, log_w, log_h
@@ -247,8 +283,8 @@ def render_latex_to_data_uri(formula: str, *, display: bool = False) -> tuple[Op
         return None, 0, 0
 
 
-def _render_math_html(formula: str, *, display: bool) -> str:
-    uri, w, h = render_latex_to_data_uri(formula, display=display)
+def _render_math_html(formula: str, *, display: bool, max_w: int = 305) -> str:
+    uri, w, h = render_latex_to_data_uri(formula, display=display, max_w=max_w)
     if uri:
         size_attrs = f' width="{w}" height="{h}"' if (w and h) else ""
         if display:
@@ -268,8 +304,8 @@ def _render_math_html(formula: str, *, display: bool) -> str:
     )
 
 
-def render_markdown_latex_html(text: str) -> str:
-    """Convert Markdown + LaTeX into dark-themed Qt RichText HTML."""
+def _render_markdown_latex_html(text: str, *, css: str, max_math_w: int) -> str:
+    """Shared Markdown + LaTeX -> Qt RichText HTML pipeline."""
     raw = text or ""
     if not raw.strip():
         return ""
@@ -319,10 +355,20 @@ def render_markdown_latex_html(text: str) -> str:
 
     # 5. Substitute rendered LaTeX images / Unicode fallbacks.
     for key, (expr, display) in math_tokens.items():
-        rendered = _render_math_html(expr, display=display)
+        rendered = _render_math_html(expr, display=display, max_w=max_math_w)
         if display:
             # Avoid wrapping block <div> inside <p>...</p> if display math stood on its own line.
             html_body = html_body.replace(f"<p>{key}</p>", rendered)
         html_body = html_body.replace(key, rendered)
 
-    return f"<html><head>{_CHAT_CSS}</head><body>{html_body}</body></html>"
+    return f"<html><head>{css}</head><body>{html_body}</body></html>"
+
+
+def render_markdown_latex_html(text: str) -> str:
+    """Convert Markdown + LaTeX into dark-themed Qt RichText HTML for chat cards."""
+    return _render_markdown_latex_html(text, css=_CHAT_CSS, max_math_w=305)
+
+
+def render_notification_html(text: str, *, max_math_w: int = 260) -> str:
+    """Convert Markdown + LaTeX into compact dark-themed Qt RichText HTML for speech bubbles."""
+    return _render_markdown_latex_html(text, css=_BUBBLE_CSS, max_math_w=max_math_w)
