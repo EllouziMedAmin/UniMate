@@ -1,9 +1,11 @@
-"""Gemini API neural Text-to-Speech engine with model cooldown failover and Windows SAPI fallback."""
+"""Gemini API neural Text-to-Speech engine with disk replay cache, voice fillers, and barge-in stop."""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
+import os
 import queue
 import re
 import sys
@@ -34,6 +36,14 @@ TTS_MODES: dict[str, str] = {
     "off": "Off",
 }
 
+TTS_THINKING_FILLERS: tuple[str, ...] = (
+    "Let me check that for you.",
+    "Give me just a second.",
+    "On it, let me take a look.",
+    "Sure, looking into that now.",
+    "One moment, checking on that.",
+)
+
 _FENCED_RE = re.compile(r"```[\s\S]*?```")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _WIN_PATH_RE = re.compile(r"(?:[A-Za-z]:\\|/)[^\s`'\"<>]+")
@@ -49,6 +59,26 @@ _COOLDOWN_BY_REASON = {
     "not_found": 3600.0,
     "auth": 3600.0,
 }
+
+
+def tts_cache_key(spoken_text: str, voice: str) -> str:
+    """Return a deterministic short hash key for cached spoken audio."""
+    v = (voice or "Kore").strip() or "Kore"
+    digest = hashlib.sha256(f"{v}\n{(spoken_text or '').strip()}".encode("utf-8")).hexdigest()[:20]
+    return f"{v.lower()}_{digest}"
+
+
+def _write_wav_atomic(path: Path, samples: np.ndarray, sample_rate: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    clipped = np.clip(np.asarray(samples, dtype=np.float32), -1.0, 1.0)
+    pcm16 = (clipped * 32767.0).astype("<i2").tobytes()
+    tmp = path.with_suffix(".wav.tmp")
+    with wave.open(str(tmp), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate) if sample_rate > 0 else 24000)
+        wf.writeframes(pcm16)
+    os.replace(tmp, path)
 
 
 def _math_to_spoken(expr: str) -> str:
@@ -99,7 +129,7 @@ def sanitize_text_for_speech(text: str, *, max_chars: int = 1200) -> str:
 
     def _inline_sub(m: re.Match[str]) -> str:
         expr = m.group(1) if m.group(1) is not None else (m.group(2) or "")
-        if m.group(2) is not None and _CURRENCY_RE.match(expr.strip()):
+        if m.group(2) is not None and _CURRENCY_ONLY_MATCH(expr):
             return m.group(0)
         return " " + _math_to_spoken(expr) + " "
 
@@ -120,6 +150,10 @@ def sanitize_text_for_speech(text: str, *, max_chars: int = 1200) -> str:
         else:
             s = clipped.rstrip() + "..."
     return s
+
+
+def _CURRENCY_ONLY_MATCH(expr: str) -> bool:
+    return bool(_CURRENCY_RE.match(expr.strip()))
 
 
 def decode_pcm_audio(raw_bytes: bytes, mime_type: str = "") -> tuple[np.ndarray, int]:
@@ -146,7 +180,7 @@ def decode_pcm_audio(raw_bytes: bytes, mime_type: str = "") -> tuple[np.ndarray,
 
 
 class GeminiTTSEngine:
-    """High-quality Gemini API TTS with silent model cooldowns, barge-in stop, and SAPI fallback."""
+    """High-quality Gemini API TTS with persistent replay cache, thinking fillers, and barge-in stop."""
 
     def __init__(
         self,
@@ -154,24 +188,36 @@ class GeminiTTSEngine:
         api_key: str = "",
         default_voice: str = "Kore",
         models: tuple[str, ...] = GEMINI_TTS_MODELS,
+        cache_dir: Optional[Path | str] = None,
+        max_reply_cache: int = 120,
         client_factory: Optional[Callable[[str], Any]] = None,
         play_fn: Optional[Callable[[np.ndarray, int, threading.Event], None]] = None,
         sapi_fn: Optional[Callable[[str, threading.Event], bool]] = None,
         on_state_change: Optional[Callable[[bool], None]] = None,
+        on_playback_event: Optional[Callable[[bool, str, str], None]] = None,
     ) -> None:
         self._api_key = (api_key or "").strip()
         self.default_voice = default_voice if default_voice in GEMINI_TTS_VOICES else "Kore"
         self._models = tuple(models)
+        self._cache_dir = Path(cache_dir) if cache_dir else None
+        self._replies_dir = (self._cache_dir / "replies") if self._cache_dir is not None else None
+        self._fillers_dir = (self._cache_dir / "fillers") if self._cache_dir is not None else None
+        self._max_reply_cache = max(10, int(max_reply_cache))
         self._client_factory = client_factory
         self._play_fn = play_fn
         self._sapi_fn = sapi_fn
         self._on_state_change = on_state_change
+        self._on_playback_event = on_playback_event
 
         self._lock = threading.RLock()
         self._cooldowns: dict[str, float] = {}
         self._gen = 0
         self._stop_ev = threading.Event()
         self._speaking = False
+        self._current_kind = ""
+        self._current_key = ""
+        self._filler_idx = 0
+        self._warming_voices: set[str] = set()
         self._client: Any = None
         self._worker: Optional[threading.Thread] = None
 
@@ -179,6 +225,16 @@ class GeminiTTSEngine:
     def is_speaking(self) -> bool:
         with self._lock:
             return self._speaking
+
+    @property
+    def current_kind(self) -> str:
+        with self._lock:
+            return self._current_kind
+
+    @property
+    def current_cache_key(self) -> str:
+        with self._lock:
+            return self._current_key
 
     def set_api_key(self, api_key: str) -> None:
         with self._lock:
@@ -200,13 +256,28 @@ class GeminiTTSEngine:
                     self._client = genai.Client(api_key=self._api_key)
             return self._client
 
-    def _set_speaking(self, speaking: bool) -> None:
+    def _set_speaking(self, speaking: bool, *, kind: str = "", key: str = "") -> None:
         with self._lock:
-            changed = self._speaking != speaking
+            new_kind = kind if speaking else ""
+            new_key = key if speaking else ""
+            state_changed = (
+                self._speaking != speaking
+                or self._current_kind != new_kind
+                or self._current_key != new_key
+            )
+            bool_changed = self._speaking != speaking
             self._speaking = speaking
-        if changed and self._on_state_change is not None:
+            self._current_kind = new_kind
+            self._current_key = new_key
+
+        if bool_changed and self._on_state_change is not None:
             try:
                 self._on_state_change(speaking)
+            except Exception:
+                pass
+        if state_changed and self._on_playback_event is not None:
+            try:
+                self._on_playback_event(speaking, new_kind, new_key)
             except Exception:
                 pass
 
@@ -220,6 +291,65 @@ class GeminiTTSEngine:
             if not ordered:
                 ordered = sorted(self._models, key=lambda m: self._cooldowns.get(m, 0.0))
         return ordered
+
+    def _lookup_cached_wav(self, cache_key: str) -> Optional[Path]:
+        if not cache_key:
+            return None
+        for d in (self._replies_dir, self._fillers_dir):
+            if d is None:
+                continue
+            p = d / f"{cache_key}.wav"
+            if p.is_file() and p.stat().st_size > 44:
+                return p
+        return None
+
+    def _save_reply_cache(self, cache_key: str, samples: np.ndarray, rate: int) -> None:
+        if self._replies_dir is None or not cache_key or len(samples) == 0:
+            return
+        try:
+            target = self._replies_dir / f"{cache_key}.wav"
+            _write_wav_atomic(target, samples, rate)
+            files = sorted(self._replies_dir.glob("*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for stale in files[self._max_reply_cache :]:
+                stale.unlink(missing_ok=True)
+        except Exception as exc:
+            log.debug("Failed writing TTS reply cache: %s", exc)
+
+    def _play_cached_wav(self, wav_path: Path, stop_ev: threading.Event) -> bool:
+        try:
+            os.utime(wav_path, None)
+        except Exception:
+            pass
+        samples, rate = decode_pcm_audio(wav_path.read_bytes(), "audio/wav")
+        if len(samples) == 0 or stop_ev.is_set():
+            return False
+
+        if self._play_fn is not None:
+            self._play_fn(samples, rate, stop_ev)
+            return not stop_ev.is_set()
+
+        import sounddevice as sd  # type: ignore[import-untyped]
+
+        step = max(256, int(rate * 0.08))
+        stream = sd.OutputStream(samplerate=rate, channels=1, dtype="float32")
+        stream.start()
+        try:
+            for idx in range(0, len(samples), step):
+                if stop_ev.is_set():
+                    stream.abort()
+                    return False
+                chunk = samples[idx : idx + step]
+                stream.write(chunk.reshape(-1, 1))
+            if stop_ev.is_set():
+                stream.abort()
+                return False
+            return True
+        finally:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
 
     def synthesize_stream(
         self,
@@ -325,15 +455,36 @@ class GeminiTTSEngine:
             raise RuntimeError("No audio synthesized from Gemini TTS.")
         return np.concatenate(chunks), used_rate, used_model
 
-    def _play_stream(self, spoken: str, *, voice: Optional[str], stop_ev: threading.Event) -> bool:
+    def _play_stream(
+        self,
+        spoken: str,
+        *,
+        voice: Optional[str],
+        stop_ev: threading.Event,
+        cache_key: str = "",
+        use_cache: bool = True,
+    ) -> bool:
+        if use_cache and cache_key:
+            cached = self._lookup_cached_wav(cache_key)
+            if cached is not None:
+                return self._play_cached_wav(cached, stop_ev)
+
+        collected: list[np.ndarray] = []
+        sample_rate = 24000
+
         if self._play_fn is not None:
             got_any = False
             for samples, rate, _model in self.synthesize_stream(spoken, voice=voice, stop_ev=stop_ev):
                 if stop_ev.is_set():
                     return False
                 got_any = True
+                sample_rate = rate
+                collected.append(samples)
                 self._play_fn(samples, rate, stop_ev)
-            return got_any and not stop_ev.is_set()
+            ok = got_any and not stop_ev.is_set()
+            if ok and use_cache and cache_key and collected:
+                self._save_reply_cache(cache_key, np.concatenate(collected), sample_rate)
+            return ok
 
         import sounddevice as sd  # type: ignore[import-untyped]
 
@@ -363,7 +514,6 @@ class GeminiTTSEngine:
 
         prebuf: list[np.ndarray] = []
         prebuf_samples = 0
-        sample_rate = 24000
         eof = False
 
         while not stop_ev.is_set():
@@ -376,6 +526,7 @@ class GeminiTTSEngine:
                 break
             chunk, sample_rate = item
             prebuf.append(chunk)
+            collected.append(chunk)
             prebuf_samples += len(chunk)
             if prebuf_samples >= int(sample_rate * 0.096):
                 break
@@ -404,10 +555,13 @@ class GeminiTTSEngine:
                     if item is None:
                         break
                     chunk, _r = item
+                    collected.append(chunk)
                     stream.write(chunk.reshape(-1, 1))
             if stop_ev.is_set():
                 stream.abort()
                 return False
+            if use_cache and cache_key and collected:
+                self._save_reply_cache(cache_key, np.concatenate(collected), sample_rate)
             return True
         finally:
             try:
@@ -441,17 +595,107 @@ class GeminiTTSEngine:
             log.warning("Windows SAPI TTS fallback failed: %s", exc)
             return False
 
+    def ensure_filler_cache(
+        self,
+        voice: Optional[str] = None,
+        *,
+        phrases: tuple[str, ...] = TTS_THINKING_FILLERS,
+    ) -> int:
+        """Generate & persist any missing thinking-filler WAV clips for ``voice``."""
+        if self._fillers_dir is None or not self._api_key:
+            return 0
+        chosen_voice = voice if voice in GEMINI_TTS_VOICES else self.default_voice
+        self._fillers_dir.mkdir(parents=True, exist_ok=True)
+        ready = 0
+        for phrase in phrases:
+            spoken = sanitize_text_for_speech(phrase)
+            if not spoken:
+                continue
+            key = tts_cache_key(spoken, chosen_voice)
+            wav_path = self._fillers_dir / f"{key}.wav"
+            if wav_path.is_file() and wav_path.stat().st_size > 44:
+                ready += 1
+                continue
+            try:
+                samples, rate, _model = self.synthesize(spoken, voice=chosen_voice)
+                if len(samples) > 0:
+                    _write_wav_atomic(wav_path, samples, rate)
+                    ready += 1
+            except Exception as exc:
+                log.debug("Stopping filler prewarm (%s): %s", chosen_voice, exc)
+                break
+        return ready
+
+    def prewarm_fillers_async(self, voice: Optional[str] = None) -> None:
+        """Warm the cached voice filler folder in a single background thread per voice."""
+        if self._fillers_dir is None or not self._api_key:
+            return
+        chosen_voice = voice if voice in GEMINI_TTS_VOICES else self.default_voice
+        with self._lock:
+            if chosen_voice in self._warming_voices:
+                return
+            self._warming_voices.add(chosen_voice)
+
+        def _warm() -> None:
+            try:
+                self.ensure_filler_cache(chosen_voice)
+            finally:
+                with self._lock:
+                    self._warming_voices.discard(chosen_voice)
+
+        threading.Thread(target=_warm, name=f"unimate-tts-fillers-{chosen_voice.lower()}", daemon=True).start()
+
+    def play_thinking_filler_async(
+        self,
+        voice: Optional[str] = None,
+        *,
+        on_done: Optional[Callable[[bool], None]] = None,
+    ) -> bool:
+        """Play a pre-cached thinking voice filler immediately from disk without hitting the API."""
+        if self._fillers_dir is None:
+            return False
+        chosen_voice = voice if voice in GEMINI_TTS_VOICES else self.default_voice
+        available: list[str] = []
+        for phrase in TTS_THINKING_FILLERS:
+            spoken = sanitize_text_for_speech(phrase)
+            if not spoken:
+                continue
+            key = tts_cache_key(spoken, chosen_voice)
+            p = self._fillers_dir / f"{key}.wav"
+            if p.is_file() and p.stat().st_size > 44:
+                available.append(spoken)
+
+        if not available:
+            self.prewarm_fillers_async(chosen_voice)
+            return False
+
+        with self._lock:
+            idx = self._filler_idx % len(available)
+            self._filler_idx += 1
+        return self.speak_async(
+            available[idx],
+            voice=chosen_voice,
+            on_done=on_done,
+            use_cache=True,
+            kind="filler",
+        )
+
     def speak_async(
         self,
         raw_text: str,
         *,
         voice: Optional[str] = None,
         on_done: Optional[Callable[[bool], None]] = None,
+        use_cache: bool = True,
+        kind: str = "reply",
     ) -> bool:
-        """Sanitize and speak ``raw_text`` asynchronously; returns False if nothing speakable."""
+        """Sanitize and speak ``raw_text`` asynchronously (replaying disk cache when available)."""
         spoken = sanitize_text_for_speech(raw_text)
         if not spoken:
             return False
+
+        chosen_voice = voice if voice in GEMINI_TTS_VOICES else self.default_voice
+        cache_key = tts_cache_key(spoken, chosen_voice)
 
         with self._lock:
             self._gen += 1
@@ -462,12 +706,18 @@ class GeminiTTSEngine:
 
         def _run() -> None:
             ok = False
-            self._set_speaking(True)
+            self._set_speaking(True, kind=kind, key=cache_key)
             try:
                 if my_stop.is_set():
                     return
                 try:
-                    ok = self._play_stream(spoken, voice=voice, stop_ev=my_stop)
+                    ok = self._play_stream(
+                        spoken,
+                        voice=chosen_voice,
+                        stop_ev=my_stop,
+                        cache_key=cache_key,
+                        use_cache=use_cache,
+                    )
                 except Exception as exc:
                     if not my_stop.is_set():
                         log.info("Gemini TTS unavailable (%s); using local Windows SAPI fallback.", exc)
@@ -475,7 +725,7 @@ class GeminiTTSEngine:
             finally:
                 with self._lock:
                     if my_gen == self._gen:
-                        self._set_speaking(False)
+                        self._set_speaking(False, kind="", key="")
                 if on_done is not None:
                     try:
                         on_done(ok)
@@ -499,4 +749,4 @@ class GeminiTTSEngine:
             sd.stop()
         except Exception:
             pass
-        self._set_speaking(False)
+        self._set_speaking(False, kind="", key="")

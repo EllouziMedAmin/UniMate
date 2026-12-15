@@ -42,7 +42,7 @@ from .scheduler import LectureReminderScheduler
 from .speech import ParakeetEngine
 from . import planner
 from .tools import RiskTier, ToolRegistry
-from .tts import GEMINI_TTS_VOICES, TTS_MODES, GeminiTTSEngine
+from .tts import GEMINI_TTS_VOICES, TTS_MODES, GeminiTTSEngine, sanitize_text_for_speech, tts_cache_key
 from .voice_commands import EloquentCpuPipeline, capture_selection_detail, format_voice_prompt
 from .watcher import ProactiveWatcher
 
@@ -90,9 +90,14 @@ class AgentRuntime:
         self._last_external_title: str = ""
         self._last_prompt_was_voice: bool = False
         self._pending_voice_flag: bool = False
+        tts_cache_dir = None if str(memory.db_path) == ":memory:" else (Path(config.data_dir) / "tts_cache")
         self.tts = GeminiTTSEngine(
             api_key=config.key_for_provider("gemini"),
             default_voice=str(memory.get_pref("tts_voice", config.tts_voice) or config.tts_voice),
+            cache_dir=tts_cache_dir,
+            on_playback_event=lambda speaking, kind, key: bus.publish(
+                EventType.TTS_STATE, speaking=speaking, kind=kind, key=key
+            ),
         )
         # CPU-only voice commands: optional GTCRN denoise before Parakeet (SPEC-04)
         self.voice = EloquentCpuPipeline(speech, root_dir=Path(config.root_dir),
@@ -226,8 +231,7 @@ class AgentRuntime:
                 open_chat=True,
                 truncated=note["truncated"],
             )
-            tts_mode = str(self.memory.get_pref("tts_mode", "voice_only") or "voice_only")
-            if tts_mode == "always" or (tts_mode == "voice_only" and self._last_prompt_was_voice):
+            if self.should_auto_speak():
                 self.speak_text_async(turn.reply)
         else:
             self.bus.publish(EventType.STATE_CHANGED, state="idle", tool="", reason="Cancelled")
@@ -274,7 +278,10 @@ class AgentRuntime:
             model=self.provider.model_name,
             thread_id=tid,
         )
-        self.bus.publish(EventType.STATE_CHANGED, state="thinking", tool="", reason="Planning next step...")
+        self.bus.publish(EventType.STATE_CHANGED, state="thinking", tool="", reason="Thinking...")
+        if self.should_auto_speak():
+            active_voice = str(self.memory.get_pref("tts_voice", self.config.tts_voice) or self.config.tts_voice)
+            self.tts.play_thinking_filler_async(voice=active_voice)
 
         turn = self.supervisor.run_turn(
             prompt,
@@ -363,6 +370,26 @@ class AgentRuntime:
         assist_mode: Optional[AssistMode] = None,
         from_voice: bool = False,
     ) -> Future[AgentRunResult]:
+        cmd = (text or "").strip().lower()
+        if cmd in {"/stop", "/mute", "/quiet", "/shh"}:
+            self.stop_speaking()
+            if cmd == "/stop":
+                self._cancel_event.set()
+            fut: Future[AgentRunResult] = Future()
+            fut.set_result(
+                AgentRunResult(
+                    run_id="tts_stop",
+                    status="completed",
+                    reply="Stopped audio.",
+                    steps=0,
+                    duration_ms=0,
+                    provider=self.provider.provider_id,
+                    model=self.provider.model_name,
+                    thread_id=thread_id,
+                )
+            )
+            return fut
+
         self._cancel_event.clear()
         self._last_prompt_was_voice = bool(from_voice or getattr(self, "_pending_voice_flag", False))
         self._pending_voice_flag = False
@@ -546,13 +573,27 @@ class AgentRuntime:
             voice = "Kore"
         return {"tts_mode": mode, "tts_voice": voice, "speaking": self.tts.is_speaking}
 
+    def should_auto_speak(self) -> bool:
+        mode = str(self.memory.get_pref("tts_mode", "voice_only") or "voice_only")
+        return mode == "always" or (mode == "voice_only" and self._last_prompt_was_voice)
+
+    def is_speaking_text(self, text: str) -> bool:
+        if not self.tts.is_speaking:
+            return False
+        voice = str(self.memory.get_pref("tts_voice", self.config.tts_voice) or self.config.tts_voice)
+        spoken = sanitize_text_for_speech(text)
+        return bool(spoken) and tts_cache_key(spoken, voice) == self.tts.current_cache_key
+
     def update_tts_settings(self, *, mode: Optional[str] = None, voice: Optional[str] = None) -> dict[str, Any]:
         if mode is not None and mode in TTS_MODES:
             self.memory.set_pref("tts_mode", mode)
         if voice is not None and voice in GEMINI_TTS_VOICES:
             self.memory.set_pref("tts_voice", voice)
             self.tts.default_voice = voice
-        return self.get_tts_settings()
+        settings = self.get_tts_settings()
+        if settings["tts_mode"] != "off" and self.config.key_for_provider("gemini"):
+            self.tts.prewarm_fillers_async(settings["tts_voice"])
+        return settings
 
     def speak_text_async(self, text: str) -> bool:
         voice = str(self.memory.get_pref("tts_voice", self.config.tts_voice) or self.config.tts_voice)
@@ -784,6 +825,9 @@ class AgentRuntime:
         if self.hotkeys is not None:
             self.hotkey_status = self.hotkeys.start()
         self.lecture_mgr.prewarm_speech_async()
+        settings = self.get_tts_settings()
+        if settings["tts_mode"] != "off" and self.config.key_for_provider("gemini"):
+            self.tts.prewarm_fillers_async(settings["tts_voice"])
 
     def shutdown(self) -> None:
         if self._closed:
@@ -876,6 +920,7 @@ def create_runtime(
         "bookmark": (cfg.hotkey_bookmark, lambda: rt_holder["rt"].bookmark_lecture_async() if "rt" in rt_holder else None),
         "voice": (cfg.hotkey_voice, lambda: rt_holder["rt"].toggle_voice_ask() if "rt" in rt_holder else None),
         "dictate": (cfg.hotkey_dictate, lambda: rt_holder["rt"].toggle_dictate() if "rt" in rt_holder else None),
+        "stop_tts": (cfg.hotkey_stop_tts, lambda: rt_holder["rt"].stop_speaking() if "rt" in rt_holder else None),
     })
 
     rt = AgentRuntime(

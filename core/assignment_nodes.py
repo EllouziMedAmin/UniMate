@@ -258,7 +258,7 @@ def apply_policy_advisory_if_detected(
             ctx.bus,
             run_id=run_id,
             node="assignment.policy_scanner",
-            label="Policy advisory recorded (Option C); continuing execution",
+            label="Checking guidelines...",
             iter_num=0,
         )
         updates["workspace_manifest"] = build_workspace_manifest(
@@ -283,7 +283,7 @@ def build_policy_scanner_node(ctx: GraphNodeContext) -> Callable[[SupervisorStat
             ctx.bus,
             run_id=run_id,
             node="assignment.policy_scanner",
-            label="Scanning assignment policy...",
+            label="Checking guidelines...",
             iter_num=0,
         )
         return apply_policy_advisory_if_detected(state, ctx, run_id=run_id, thread_id=thread_id)
@@ -389,7 +389,7 @@ def build_rubric_critic_node(ctx: GraphNodeContext) -> Callable[[SupervisorState
                 ctx.bus,
                 run_id=run_id,
                 node="assignment.rubric_critic",
-                label=f"Rubric check failed (retry {next_iter}/{cap})",
+                label="Refining to match rubric...",
                 iter_num=next_iter,
             )
             ctx.memory.add_audit(
@@ -418,7 +418,7 @@ def build_rubric_critic_node(ctx: GraphNodeContext) -> Callable[[SupervisorState
             ctx.bus,
             run_id=run_id,
             node="assignment.rubric_critic",
-            label=f"Rubric critic cap reached ({current_iter}/{cap}); terminating",
+            label="Finalizing response...",
             iter_num=current_iter,
         )
         ctx.memory.add_audit(

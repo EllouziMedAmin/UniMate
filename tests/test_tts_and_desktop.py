@@ -219,3 +219,117 @@ def test_ui_chat_card_actions_and_tts_settings() -> None:
             win.close()
         finally:
             mem.close()
+
+
+
+def test_tts_replay_cache_and_thinking_fillers() -> None:
+    from core.tts import TTS_THINKING_FILLERS, tts_cache_key
+
+    with tempfile.TemporaryDirectory() as td:
+        cache_dir = Path(td) / "tts_cache"
+        api_calls: list[str] = []
+        played_lengths: list[int] = []
+
+        class _CountingModels:
+            def generate_content_stream(self, *, model, contents, config):
+                api_calls.append(contents)
+                pcm = (np.ones(2400, dtype="<i2") * 900).tobytes()
+                part = SimpleNamespace(inline_data=SimpleNamespace(data=pcm, mime_type="audio/L16;codec=pcm;rate=24000"))
+                yield SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))])
+
+        tts = GeminiTTSEngine(
+            api_key="test-key",
+            default_voice="Kore",
+            cache_dir=cache_dir,
+            client_factory=lambda _k: SimpleNamespace(models=_CountingModels()),
+            play_fn=lambda samples, rate, _ev: played_lengths.append(len(samples)),
+        )
+
+        # 1. First play generates via API and caches WAV on disk
+        ev1 = threading.Event()
+        assert tts.speak_async("Here is your summary.", on_done=lambda _ok: ev1.set()) is True
+        assert ev1.wait(timeout=3.0)
+        assert len(api_calls) == 1
+        key = tts_cache_key(sanitize_text_for_speech("Here is your summary."), "Kore")
+        assert (cache_dir / "replies" / f"{key}.wav").is_file()
+
+        # 2. Replay hits disk cache with ZERO additional Gemini API calls
+        ev2 = threading.Event()
+        assert tts.speak_async("Here is your summary.", on_done=lambda _ok: ev2.set()) is True
+        assert ev2.wait(timeout=3.0)
+        assert len(api_calls) == 1
+        assert len(played_lengths) == 2
+
+        # 3. Ensure thinking voice fillers are cached and play offline with ZERO API calls
+        ready = tts.ensure_filler_cache("Kore", phrases=TTS_THINKING_FILLERS[:2])
+        assert ready == 2
+        calls_before_filler = len(api_calls)
+        ev_f1 = threading.Event()
+        ev_f2 = threading.Event()
+        assert tts.play_thinking_filler_async("Kore", on_done=lambda _ok: ev_f1.set()) is True
+        assert ev_f1.wait(timeout=3.0)
+        assert tts.play_thinking_filler_async("Kore", on_done=lambda _ok: ev_f2.set()) is True
+        assert ev_f2.wait(timeout=3.0)
+        assert len(api_calls) == calls_before_filler
+        assert len(played_lengths) == 4
+
+
+def test_stop_tts_controls_slash_command_and_natural_fillers() -> None:
+    from core.events import Event, EventType
+    from core.graph_nodes import THINKING_FILLERS, _friendly_tool_status
+    from core.tts import tts_cache_key
+    from ui.companion_window import MascotWindow
+
+    # Natural step fillers contain no internal subgraph or raw tool names
+    assert all("(" not in lbl for lbl in THINKING_FILLERS)
+    assert _friendly_tool_status(["web_search"]) == "Searching the web..."
+    assert _friendly_tool_status(["career_workspace_op"]) == "Checking your career files..."
+
+    with tempfile.TemporaryDirectory() as td:
+        mem = MemoryStore(Path(td) / "ui_stop_tts.db")
+        try:
+            stop_calls: list[str] = []
+            win = MascotWindow(initial_size=112, runtime=None)
+            win.runtime = SimpleNamespace(
+                memory=mem,
+                config=SimpleNamespace(root_dir=Path(td), data_dir=Path(td)),
+                registry=ToolRegistry(),
+                provider=SimpleNamespace(provider_id="test", model_name="fake"),
+                speech=SimpleNamespace(is_loaded=False),
+                watcher=SimpleNamespace(enabled=True),
+                lecture_mgr=SimpleNamespace(is_recording=False),
+                tts=SimpleNamespace(is_speaking=False, default_voice="Kore"),
+                get_moodle_status=lambda: {"configured": False},
+                get_tts_settings=lambda: {"tts_mode": "voice_only", "tts_voice": "Kore", "speaking": False},
+                stop_speaking=lambda: stop_calls.append("stopped"),
+                is_speaking_text=lambda _t: False,
+                speak_text_async=lambda _t: True,
+                submit_prompt=lambda txt: stop_calls.append(f"prompt:{txt}"),
+            )
+            d = win.drawer
+            reply = "Your internship matches are ready."
+            d.add_chat_message("assistant", reply)
+            spk_btn = d._speak_buttons[0][0]
+            assert spk_btn.text() == "🔊"
+            assert d.btn_stop_tts.isHidden()
+
+            key = tts_cache_key(sanitize_text_for_speech(reply), "Kore")
+            win._on_agent_event(Event(EventType.TTS_STATE, {"speaking": True, "kind": "reply", "key": key}))
+            assert not d.btn_stop_tts.isHidden()
+            assert spk_btn.text() == "⏹"
+            assert not win.bubble.btn_stop_tts.isHidden()
+
+            # Clicking header Stop button stops playback without firing submit_prompt
+            d.btn_stop_tts.click()
+            assert len(stop_calls) == 1
+
+            # Typing /mute stops TTS directly instead of submitting to the LLM
+            win.send_prompt("/mute")
+            assert len(stop_calls) == 2
+
+            win._on_agent_event(Event(EventType.TTS_STATE, {"speaking": False, "kind": "", "key": ""}))
+            assert d.btn_stop_tts.isHidden()
+            assert spk_btn.text() == "🔊"
+            win.close()
+        finally:
+            mem.close()

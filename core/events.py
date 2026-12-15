@@ -43,6 +43,7 @@ class EventType(str, Enum):
     RUBRIC_UPDATED = "rubric_updated"
     ARTIFACT_UPDATED = "artifact_updated"
     POLICY_ADVISORY = "policy_advisory"
+    TTS_STATE = "tts_state"
 
 
 @dataclass(frozen=True)

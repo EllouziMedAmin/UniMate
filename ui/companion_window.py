@@ -55,7 +55,7 @@ from core.profile import (
     set_flag,
     update_profile,
 )
-from core.tts import GEMINI_TTS_VOICES, TTS_MODES
+from core.tts import GEMINI_TTS_VOICES, TTS_MODES, sanitize_text_for_speech, tts_cache_key
 from core.voice_commands import find_gtcrn_model
 
 from .mascot_canvas import MascotCanvas
@@ -302,6 +302,7 @@ class _SpeechBubble(QWidget):
         on_approve: Callable[[str, str, dict[str, Any]], None],
         on_dismiss: Callable[[str, str, dict[str, Any]], None],
         on_open_chat: Optional[Callable[[], None]] = None,
+        on_stop_tts: Optional[Callable[[], None]] = None,
     ):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -310,7 +311,10 @@ class _SpeechBubble(QWidget):
         self._on_approve = on_approve
         self._on_dismiss = on_dismiss
         self._open_chat_cb = on_open_chat
+        self._on_stop_tts = on_stop_tts
         self._open_chat_enabled = False
+        self._truncated_open_chat = False
+        self._tts_speaking = False
         self._raw_body = ""
         self._auto_hide_ms = 0
         self._hovered = False
@@ -364,6 +368,12 @@ class _SpeechBubble(QWidget):
         self.btn_open.setCursor(Qt.PointingHandCursor)
         self.btn_open.clicked.connect(self._open_chat_clicked)
         or_lay.addWidget(self.btn_open)
+        self.btn_stop_tts = QPushButton("⏹ Stop", objectName="recStop")
+        self.btn_stop_tts.setToolTip("Stop audio playback (Ctrl+Alt+S)")
+        self.btn_stop_tts.setCursor(Qt.PointingHandCursor)
+        self.btn_stop_tts.clicked.connect(lambda: self._on_stop_tts and self._on_stop_tts())
+        self.btn_stop_tts.hide()
+        or_lay.addWidget(self.btn_stop_tts)
         or_lay.addStretch(1)
         self.open_row.hide()
         lay.addWidget(self.open_row)
@@ -408,6 +418,7 @@ class _SpeechBubble(QWidget):
         self._action_meta = dict(action_meta or {})
         self._raw_body = body or ""
         self._auto_hide_ms = int(auto_hide_ms)
+        self._truncated_open_chat = bool(truncated)
         self._open_chat_enabled = bool(open_chat and not action_id and self._open_chat_cb is not None)
 
         self.lbl_tag.setText(tag)
@@ -429,7 +440,7 @@ class _SpeechBubble(QWidget):
         self._body_scroll.setVisible(bool(body_html))
         self._body_scroll.viewport().setCursor(Qt.PointingHandCursor if self._open_chat_enabled else Qt.ArrowCursor)
 
-        self.open_row.setVisible(bool(truncated and self._open_chat_enabled and not action_id))
+        self._sync_open_row_visibility()
         self.btn_ok.setText(_esc_btn(approve_label or "Approve"))
         self.btn_no.setText(_esc_btn(reject_label or "Reject"))
         self.btn_row.setVisible(bool(action_id))
@@ -466,6 +477,20 @@ class _SpeechBubble(QWidget):
         self.raise_()
         if self._auto_hide_ms > 0 and not action_id and not self._hovered:
             self._auto_hide.start(self._auto_hide_ms)
+
+    def _sync_open_row_visibility(self):
+        show_open = bool(self._truncated_open_chat and self._open_chat_enabled and not self._action_id)
+        show_stop = bool(self._tts_speaking and not self._action_id)
+        self.btn_open.setVisible(show_open)
+        self.btn_stop_tts.setVisible(show_stop)
+        self.open_row.setVisible(show_open or show_stop)
+
+    def set_tts_speaking(self, speaking: bool):
+        self._tts_speaking = bool(speaking)
+        self._sync_open_row_visibility()
+        if self.isVisible():
+            self.layout().activate()
+            self.setFixedHeight(max(44, self.sizeHint().height()))
 
     def _open_chat_clicked(self):
         self._auto_hide.stop()
@@ -527,6 +552,7 @@ class _CompanionDrawer(QWidget):
         self._is_running = False
         self._has_messages = False
         self._undo_buttons: dict[str, QPushButton] = {}
+        self._speak_buttons: list[tuple[QPushButton, str]] = []
         self._rec_started_mono: float = 0.0
         self._rec_course: str = ""
         self._syncing_audio_ui = False
@@ -546,6 +572,12 @@ class _CompanionDrawer(QWidget):
         top.setSpacing(6)
         top.addWidget(QLabel(APP_NAME, objectName="title"))
         top.addStretch(1)
+        self.btn_stop_tts = QPushButton("⏹ Stop audio", objectName="recStop")
+        self.btn_stop_tts.setToolTip("Stop speaking (Ctrl+Alt+S / Esc)")
+        self.btn_stop_tts.setCursor(Qt.PointingHandCursor)
+        self.btn_stop_tts.clicked.connect(self.ctrl.stop_speaking)
+        self.btn_stop_tts.hide()
+        top.addWidget(self.btn_stop_tts)
         btn_close = QToolButton(text="✕", toolTip="Close")
         btn_close.clicked.connect(self.hide)
         top.addWidget(btn_close)
@@ -782,6 +814,7 @@ class _CompanionDrawer(QWidget):
 
     def _clear_chat_widgets(self):
         self._undo_buttons.clear()
+        self._speak_buttons.clear()
         while self.chat_layout.count() > 1:
             it = self.chat_layout.takeAt(0)
             if it.widget():
@@ -846,20 +879,25 @@ class _CompanionDrawer(QWidget):
 
         if raw_text.strip():
             btn_spk = QPushButton("🔊", objectName="smallBtn")
-            btn_spk.setToolTip("Read reply aloud (click again to stop)")
+            btn_spk.setToolTip("Read reply aloud or stop (cached after first play)")
             btn_spk.setCursor(Qt.PointingHandCursor)
 
-            def _on_speak(_c=False, txt=raw_text) -> None:
+            def _on_speak(_c=False, txt=raw_text, btn=btn_spk) -> None:
                 rt = self.ctrl.runtime
-                if rt is None or not hasattr(rt, "speak_text_async"):
+                if rt is None:
                     return
-                if getattr(rt, "tts", None) is not None and rt.tts.is_speaking:
+                is_active = (
+                    (hasattr(rt, "is_speaking_text") and rt.is_speaking_text(txt))
+                    or btn.text() == "⏹"
+                )
+                if is_active and hasattr(rt, "stop_speaking"):
                     rt.stop_speaking()
-                else:
+                elif hasattr(rt, "speak_text_async"):
                     rt.speak_text_async(txt)
 
             btn_spk.clicked.connect(_on_speak)
             arow.addWidget(btn_spk)
+            self._speak_buttons.append((btn_spk, raw_text))
 
             btn_copy = QPushButton("Copy", objectName="smallBtn")
             btn_copy.setToolTip("Copy reply to clipboard")
@@ -911,6 +949,35 @@ class _CompanionDrawer(QWidget):
         self.select_tab("chat")
         self.ctrl.send_prompt(f"Let's start work on {code} \"{a.get('title', '')}\" (due {a.get('due_at', '')}). "
                               "Read the brief and rubric first, then suggest a plan.")
+
+    def set_tts_speaking(self, speaking: bool, *, active_key: str = ""):
+        self.btn_stop_tts.setVisible(bool(speaking))
+        rt = self.ctrl.runtime
+        voice = "Kore"
+        if rt is not None:
+            if hasattr(rt, "get_tts_settings"):
+                voice = str((rt.get_tts_settings() or {}).get("tts_voice") or "Kore")
+            elif getattr(rt, "tts", None) is not None:
+                voice = str(getattr(rt.tts, "default_voice", "Kore") or "Kore")
+        kept: list[tuple[QPushButton, str]] = []
+        for btn, txt in self._speak_buttons:
+            try:
+                key = tts_cache_key(sanitize_text_for_speech(txt), voice)
+                is_this = bool(speaking and active_key and key == active_key)
+                btn.setText("⏹" if is_this else "🔊")
+                kept.append((btn, txt))
+            except RuntimeError:
+                continue
+        self._speak_buttons = kept
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            rt = self.ctrl.runtime
+            if rt is not None and getattr(rt, "tts", None) is not None and rt.tts.is_speaking:
+                self.ctrl.stop_speaking()
+                e.accept()
+                return
+        super().keyPressEvent(e)
 
     def mark_undone(self, audit_id: str):
         btn = self._undo_buttons.get(audit_id)
@@ -1204,7 +1271,10 @@ class _CompanionDrawer(QWidget):
         foot_row.addStretch(1)
         lay.addLayout(foot_row)
 
-        shortcuts = QLabel("Ctrl+Alt+U talk · Ctrl+Alt+D dictate · Ctrl+Alt+L notes · Ctrl+Alt+B mark", objectName="muted")
+        shortcuts = QLabel(
+            "Ctrl+Alt+U talk · Ctrl+Alt+D dictate · Ctrl+Alt+S mute · Ctrl+Alt+L notes · Ctrl+Alt+B mark",
+            objectName="muted",
+        )
         lay.addWidget(shortcuts)
         lay.addStretch(1)
 
@@ -1438,6 +1508,7 @@ class MascotWindow(QWidget):
             on_approve=self._on_bubble_accept,
             on_dismiss=self._on_bubble_reject,
             on_open_chat=lambda: self._open_drawer_tab("chat"),
+            on_stop_tts=self.stop_speaking,
         )
         self.drawer = _CompanionDrawer(self)
 
@@ -1478,6 +1549,7 @@ class MascotWindow(QWidget):
         m = QMenu()
         m.addAction(f"Open {APP_NAME}", self.toggle_drawer)
         m.addAction("Talk (Ctrl+Alt+U)", self.toggle_voice_ask)
+        m.addAction("Stop speaking (Ctrl+Alt+S)", self.stop_speaking)
         m.addAction("Lecture notes (Ctrl+Alt+L)", self.toggle_listening)
         m.addAction("Settings", self.open_settings)
         m.addAction("Dashboard", lambda: self._open_drawer_tab("dashboard"))
@@ -1678,6 +1750,13 @@ class MascotWindow(QWidget):
             if warning:
                 self.drawer.add_chat_message("assistant", f"Note on AI use: {warning}")
 
+        elif et == EventType.TTS_STATE:
+            speaking = bool(p.get("speaking", False))
+            key = str(p.get("key", ""))
+            self.drawer.set_tts_speaking(speaking, active_key=key)
+            self.bubble.set_tts_speaking(speaking)
+            self._reposition_companions()
+
         elif et == EventType.BUBBLE_NOTICE:
             aid = str(p.get("approval_id", ""))
             if not aid and self.drawer.isVisible():
@@ -1772,9 +1851,20 @@ class MascotWindow(QWidget):
         clean = (text or "").strip()
         if not clean or self.runtime is None:
             return
+        cmd = clean.lower()
+        if cmd in {"/stop", "/mute", "/quiet", "/shh"}:
+            self.stop_speaking()
+            if cmd == "/stop" and self.drawer._is_running:
+                self.cancel_run()
+            self.drawer.set_activity("")
+            return
         if self.runtime.is_sleeping:
             self.runtime.set_sleeping(False)
         self.runtime.submit_prompt(clean)
+
+    def stop_speaking(self):
+        if self.runtime is not None and hasattr(self.runtime, "stop_speaking"):
+            self.runtime.stop_speaking()
 
     def cancel_run(self):
         if self.runtime is not None:
@@ -1997,6 +2087,8 @@ class MascotWindow(QWidget):
         menu.setStyleSheet(GLASS_STYLE)
         menu.addAction(f"Open {APP_NAME}", self.toggle_drawer)
         menu.addAction("Talk (Ctrl+Alt+U)", self.toggle_voice_ask)
+        if self.runtime is not None and getattr(self.runtime, "tts", None) is not None and self.runtime.tts.is_speaking:
+            menu.addAction("Stop speaking (Ctrl+Alt+S)", self.stop_speaking)
         is_rec = bool(self.runtime and self.runtime.lecture_mgr.is_recording)
         menu.addAction("Stop notes (Ctrl+Alt+L)" if is_rec else "Start notes (Ctrl+Alt+L)", self.toggle_listening)
         if is_rec:

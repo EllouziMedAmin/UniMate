@@ -47,6 +47,49 @@ from .graph_state import (
 from .memory import MemoryStore
 from .policy_guard import build_confirm_interrupt_payload
 
+THINKING_FILLERS: tuple[str, ...] = (
+    "Thinking...",
+    "Looking into that...",
+    "Let me check...",
+    "On it...",
+    "Working on that...",
+)
+
+_TOOL_PREFIX_STATUS: tuple[tuple[str, str], ...] = (
+    ("web_search", "Searching the web..."),
+    ("web_fetch_page", "Reading webpage..."),
+    ("moodle_", "Checking Moodle..."),
+    ("calendar_", "Checking your schedule..."),
+    ("schedule_", "Checking your schedule..."),
+    ("timetable_", "Checking your schedule..."),
+    ("study_plan_", "Planning your study time..."),
+    ("email_draft", "Drafting email..."),
+    ("report_build_document", "Building document..."),
+    ("sandbox_execute", "Running code..."),
+    ("career_workspace_op", "Checking your career files..."),
+    ("lecture_", "Checking your notes..."),
+    ("flashcards_", "Checking your notes..."),
+    ("workspace_", "Checking your workspace..."),
+    ("rubric_", "Checking Rubric..."),
+    ("paste_to_active_window", "Preparing to paste..."),
+    ("course_search", "Searching course materials..."),
+    ("document_read_pages", "Searching course materials..."),
+    ("hybrid_search", "Searching course materials..."),
+    ("screen_snip", "Inspecting your screen..."),
+)
+
+
+def _friendly_tool_status(tool_names: list[str]) -> str:
+    for raw in tool_names:
+        name = (raw or "").strip().lower()
+        if not name:
+            continue
+        for prefix, label in _TOOL_PREFIX_STATUS:
+            if name == prefix or name.startswith(prefix):
+                return label
+    return "Working on it..."
+
+
 _ROUTER_SYSTEM_PROMPT = (
     "You are UniMate's supervisor router. Choose the best subgraph for the student's request and check whether "
     "they requested a temporary tutoring mode override for THIS turn only.\n"
@@ -183,7 +226,7 @@ def build_prepare_node(ctx: GraphNodeContext) -> Callable[[SupervisorState, Runn
     def prepare_turn(state: SupervisorState, config: RunnableConfig) -> dict[str, Any]:
         run_id = resolve_run_id(state, config)
         thread_id = resolve_thread_id(state, config)
-        emit_step_progress(ctx.bus, run_id=run_id, node="supervisor.prepare", label="Loading workspace context...", iter_num=0)
+        emit_step_progress(ctx.bus, run_id=run_id, node="supervisor.prepare", label="Thinking...", iter_num=0)
 
         prompt_text = latest_human_text(list(state.get("messages") or []))
         assist_mode, override_reason = _resolve_turn_assist_mode(
@@ -281,7 +324,7 @@ def build_route_node(ctx: GraphNodeContext) -> Callable[[SupervisorState, Runnab
                 )
                 updates["assist_mode"] = override_mode
                 updates["override_reason"] = override_reason
-        emit_step_progress(ctx.bus, run_id=run_id, node="supervisor.route", label=f"Routing to {chosen}...", iter_num=0)
+        emit_step_progress(ctx.bus, run_id=run_id, node="supervisor.route", label="Looking into that...", iter_num=0)
         updates["route"] = chosen
         return updates
 
@@ -298,9 +341,9 @@ def _make_agent_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[[
         step_num = int(state.get("tool_steps") or 0) + 1
         critique_iter = int(state.get("critique_iter") or 0)
         label = (
-            f"Revising draft (critic retry {critique_iter}/{ctx.max_critique_iters})..."
+            "Polishing the draft..."
             if scope_name == "assignment" and critique_iter > 0
-            else f"Reasoning ({scope_name})..."
+            else THINKING_FILLERS[(step_num - 1) % len(THINKING_FILLERS)]
         )
         emit_step_progress(ctx.bus, run_id=run_id, node=f"{scope_name}.agent", label=label, iter_num=step_num)
 
@@ -351,8 +394,8 @@ def _make_tools_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[[
         tool_calls = pending_tool_calls_remaining(messages)
         prior_seen = _current_turn_seen_calls(messages)
         next_step = int(state.get("tool_steps") or 0) + 1
-        call_names = ", ".join(str(tc.get("name") or "") for tc in tool_calls)
-        emit_step_progress(ctx.bus, run_id=run_id, node=f"{scope_name}.tools", label=f"Running {call_names}...", iter_num=next_step)
+        tool_status = _friendly_tool_status([str(tc.get("name") or "") for tc in tool_calls])
+        emit_step_progress(ctx.bus, run_id=run_id, node=f"{scope_name}.tools", label=tool_status, iter_num=next_step)
 
         is_socratic_assignment = scope_name == "assignment" and str(state.get("assist_mode") or "") == "socratic"
         out_messages: list[ToolMessage] = []
@@ -475,7 +518,7 @@ def _make_wrapup_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[
             ctx.bus,
             run_id=run_id,
             node=f"{scope_name}.wrapup",
-            label=f"Reached tool step budget ({ctx.max_tool_steps})",
+            label="Summarizing what I found...",
             iter_num=int(state.get("tool_steps") or 0),
         )
         manifest = str(state.get("workspace_manifest") or "")
