@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import os
 import re
 import subprocess
 import sys
@@ -284,14 +287,43 @@ def _reveal_path_in_folder(path: Path) -> None:
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(res.parent)))
 
 
+@contextlib.contextmanager
+def pause_topmost_windows(widgets: Optional[list[Optional[QWidget]]] = None):
+    """Temporarily lower UniMate topmost windows so native OS dialogs open cleanly on top."""
+    lowered: list[QWidget] = []
+    use_win32 = sys.platform == "win32" and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+    targets = widgets if widgets is not None else list(QApplication.topLevelWidgets())
+    if use_win32:
+        user32 = ctypes.windll.user32
+        for w in targets:
+            try:
+                if w is not None and w.isVisible() and (w.windowFlags() & Qt.WindowStaysOnTopHint):
+                    user32.SetWindowPos(int(w.winId()), -2, 0, 0, 0, 0, 0x0013)
+                    lowered.append(w)
+            except Exception:
+                pass
+    try:
+        yield
+    finally:
+        if use_win32:
+            user32 = ctypes.windll.user32
+            for w in lowered:
+                try:
+                    if w.isVisible():
+                        user32.SetWindowPos(int(w.winId()), -1, 0, 0, 0, 0, 0x0013)
+                except Exception:
+                    pass
+
+
 class _FilePreviewDialog(QDialog):
-    """Lightweight dark-themed in-app document viewer with Open on PC & Folder buttons."""
+    """Non-modal dark-themed in-app document viewer positioned beside the drawer."""
 
     def __init__(self, file_path: Path, parent: Optional[QWidget] = None):
-        super().__init__(parent)
+        super().__init__(None, Qt.Window | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.file_path = file_path.resolve()
         self.setWindowTitle(f"{APP_NAME} — {self.file_path.name}")
-        self.resize(640, 720)
+        self.resize(620, 700)
         self.setStyleSheet(GLASS_STYLE + " QDialog { background: #0d0e13; color: #f4f4f5; }")
 
         lay = QVBoxLayout(self)
@@ -316,7 +348,7 @@ class _FilePreviewDialog(QDialog):
 
         btn_close = QPushButton("Close", objectName="smallBtn")
         btn_close.setCursor(Qt.PointingHandCursor)
-        btn_close.clicked.connect(self.accept)
+        btn_close.clicked.connect(self.close)
         hdr.addWidget(btn_close)
         lay.addLayout(hdr)
 
@@ -397,41 +429,6 @@ class _FilePreviewDialog(QDialog):
             "border-radius: 8px; padding: 8px; font-family: Consolas, monospace; font-size: 9pt;"
         )
         self.body_area.setWidget(ed)
-
-
-class _NewConversationDialog(QDialog):
-    """Compact themed dialog for starting a new conversation thread."""
-
-    def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self.setWindowTitle(f"{APP_NAME} — New Conversation")
-        self.resize(320, 155)
-        self.setStyleSheet(GLASS_STYLE + " QDialog { background: #0d0e13; color: #f4f4f5; }")
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(8)
-
-        lay.addWidget(QLabel("Theme", objectName="muted"))
-        self.cmb_theme = QComboBox()
-        for t in _CONVERSATION_THEMES:
-            self.cmb_theme.addItem(t, userData=t)
-        lay.addWidget(self.cmb_theme)
-
-        lay.addWidget(QLabel("Title (optional)", objectName="muted"))
-        self.inp_title = QLineEdit()
-        self.inp_title.setPlaceholderText("Auto from first message")
-        lay.addWidget(self.inp_title)
-
-        row = QHBoxLayout()
-        row.addStretch(1)
-        btn_cancel = QPushButton("Cancel", objectName="smallBtn")
-        btn_cancel.clicked.connect(self.reject)
-        btn_ok = QPushButton("Create", objectName="primary")
-        btn_ok.clicked.connect(self.accept)
-        row.addWidget(btn_cancel)
-        row.addWidget(btn_ok)
-        lay.addLayout(row)
 
 
 def _esc_btn(text: str) -> str:
@@ -778,6 +775,7 @@ class _CompanionDrawer(QWidget):
         self._has_messages = False
         self._undo_buttons: dict[str, QPushButton] = {}
         self._speak_buttons: list[tuple[QPushButton, str]] = []
+        self._preview_windows: list[QDialog] = []
         self._syncing_threads = False
         self._rec_started_mono: float = 0.0
         self._rec_course: str = ""
@@ -909,6 +907,37 @@ class _CompanionDrawer(QWidget):
         thread_row.addWidget(self.btn_new_thread)
         thread_row.addWidget(self.btn_del_thread)
         lay.addLayout(thread_row)
+
+        # Inline non-blocking New Conversation card (avoids Windows modal popup traps)
+        self.new_thread_bar = QFrame(objectName="card")
+        ntl = QVBoxLayout(self.new_thread_bar)
+        ntl.setContentsMargins(8, 7, 8, 7)
+        ntl.setSpacing(5)
+        nt_top = QHBoxLayout()
+        nt_top.setSpacing(5)
+        self.cmb_new_theme = QComboBox()
+        for t in _CONVERSATION_THEMES:
+            self.cmb_new_theme.addItem(t, userData=t)
+        self.inp_new_title = QLineEdit()
+        self.inp_new_title.setPlaceholderText("Title (optional)")
+        self.inp_new_title.returnPressed.connect(self._confirm_new_thread)
+        nt_top.addWidget(self.cmb_new_theme, 0)
+        nt_top.addWidget(self.inp_new_title, 1)
+        ntl.addLayout(nt_top)
+        nt_btns = QHBoxLayout()
+        nt_btns.setSpacing(5)
+        nt_btns.addStretch(1)
+        btn_nt_cancel = QPushButton("Cancel", objectName="smallBtn")
+        btn_nt_cancel.setCursor(Qt.PointingHandCursor)
+        btn_nt_cancel.clicked.connect(self.new_thread_bar.hide)
+        self.btn_nt_create = QPushButton("Create", objectName="primary")
+        self.btn_nt_create.setCursor(Qt.PointingHandCursor)
+        self.btn_nt_create.clicked.connect(self._confirm_new_thread)
+        nt_btns.addWidget(btn_nt_cancel)
+        nt_btns.addWidget(self.btn_nt_create)
+        ntl.addLayout(nt_btns)
+        self.new_thread_bar.hide()
+        lay.addWidget(self.new_thread_bar)
 
         # Assist mode toggle (persisted to preferences.assist_mode) + live step pill
         mode_row = QHBoxLayout()
@@ -1155,7 +1184,7 @@ class _CompanionDrawer(QWidget):
             btn_prev = QPushButton("Preview", objectName="smallBtn")
             btn_prev.setCursor(Qt.PointingHandCursor)
             btn_prev.setToolTip(f"Preview {fp.name} inside UniMate")
-            btn_prev.clicked.connect(lambda _c=False, p=fp: _FilePreviewDialog(p, self).exec())
+            btn_prev.clicked.connect(lambda _c=False, p=fp: self._open_file_preview(p))
             frow.addWidget(btn_prev)
 
             btn_open = QPushButton("Open", objectName="smallBtn")
@@ -1341,15 +1370,54 @@ class _CompanionDrawer(QWidget):
         rt = self.ctrl.runtime
         if rt is None or not hasattr(rt, "new_conversation"):
             return
-        dlg = _NewConversationDialog(self)
-        if dlg.exec() != QDialog.Accepted:
+        opening = not self.new_thread_bar.isVisible()
+        self.new_thread_bar.setVisible(opening)
+        if opening:
+            self.cmb_new_theme.setCurrentIndex(0)
+            self.inp_new_title.clear()
+            self.inp_new_title.setFocus()
+
+    def _confirm_new_thread(self):
+        rt = self.ctrl.runtime
+        if rt is None or not hasattr(rt, "new_conversation"):
+            self.new_thread_bar.hide()
             return
-        theme = str(dlg.cmb_theme.currentData() or "General")
-        title = dlg.inp_title.text().strip() or "New conversation"
+        theme = str(self.cmb_new_theme.currentData() or "General")
+        title = self.inp_new_title.text().strip() or "New conversation"
         rt.new_conversation(title=title, theme=theme)
+        self.new_thread_bar.hide()
         self.refresh_conversations()
         self.load_chat_history([])
         self.input_box.setFocus()
+
+    def _open_file_preview(self, file_path: Path) -> _FilePreviewDialog:
+        dlg = _FilePreviewDialog(file_path, parent=None)
+        self._preview_windows.append(dlg)
+        dlg.destroyed.connect(lambda _o=None, d=dlg: self._preview_windows.remove(d) if d in self._preview_windows else None)
+
+        # Position beside the drawer within screen bounds so neither hides behind the other.
+        try:
+            scr = self.screen() or QGuiApplication.primaryScreen()
+            geo = scr.availableGeometry()
+            dg = self.frameGeometry()
+            pw, ph = dlg.width(), dlg.height()
+            left_x = dg.left() - pw - 10
+            right_x = dg.right() + 10
+            if left_x >= geo.left() + 6:
+                px = left_x
+            elif right_x + pw <= geo.right() - 6:
+                px = right_x
+            else:
+                px = max(geo.left() + 8, (geo.width() - pw) // 2 + geo.left())
+            py = max(geo.top() + 8, min(geo.bottom() - ph - 8, dg.bottom() - ph))
+            dlg.move(px, py)
+        except Exception:
+            pass
+
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
 
     def _on_delete_thread(self):
         rt = self.ctrl.runtime
@@ -1372,12 +1440,13 @@ class _CompanionDrawer(QWidget):
 
     def _on_attach_clicked(self):
         start_dir = str(Path.home() / "Downloads") if (Path.home() / "Downloads").is_dir() else str(Path.home())
-        fpath, _ = QFileDialog.getOpenFileName(
-            self,
-            "Attach a file for UniMate",
-            start_dir,
-            "Documents & Code (*.pdf *.docx *.pptx *.tex *.md *.txt *.py *.ipynb *.csv *.json *.html);;All files (*.*)",
-        )
+        with pause_topmost_windows([self.ctrl, self, self.ctrl.bubble, self.ctrl.dock]):
+            fpath, _ = QFileDialog.getOpenFileName(
+                None,
+                "Attach a file for UniMate",
+                start_dir,
+                "Documents & Code (*.pdf *.docx *.pptx *.tex *.md *.txt *.py *.ipynb *.csv *.json *.html);;All files (*.*)",
+            )
         if fpath:
             self._insert_attached_path(fpath)
 
@@ -2566,6 +2635,11 @@ class MascotWindow(QWidget):
             self._bridge.close()
         self.dock.close()
         self.bubble.close()
+        for pw in list(getattr(self.drawer, "_preview_windows", ())):
+            try:
+                pw.close()
+            except Exception:
+                pass
         self.drawer.close()
         if self.tray:
             self.tray.hide()

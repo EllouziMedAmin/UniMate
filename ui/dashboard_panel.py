@@ -458,7 +458,10 @@ class DashboardPage(QWidget):
         rt = self._rt()
         if rt is None:
             return
-        path, _ = QFileDialog.getOpenFileName(self, "Import timetable", "", "Timetable (*.ics *.png *.jpg *.jpeg *.webp)")
+        from ui.companion_window import pause_topmost_windows
+
+        with pause_topmost_windows():
+            path, _ = QFileDialog.getOpenFileName(None, "Import timetable", "", "Timetable (*.ics *.png *.jpg *.jpeg *.webp)")
         if path:
             self.set_status("Reading timetable...")
             rt.import_timetable_async(path)

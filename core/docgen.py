@@ -99,6 +99,18 @@ def _find_edge_or_chrome() -> Optional[str]:
     return None
 
 
+def _html_has_at_page(html_source: Path | str, *, is_file: bool) -> bool:
+    try:
+        if is_file:
+            p = Path(html_source)
+            if p.is_file():
+                return "@page" in p.read_text(encoding="utf-8", errors="ignore")[:65536].lower()
+            return False
+        return "@page" in str(html_source)[:65536].lower()
+    except OSError:
+        return False
+
+
 def compile_html_to_pdf(
     html_source: Path | str,
     out_pdf: Path,
@@ -110,7 +122,12 @@ def compile_html_to_pdf(
     """Render HTML/CSS to a real PDF via Playwright Chromium, with headless Edge/Chrome fallback."""
     out_pdf = Path(out_pdf).resolve()
     out_pdf.parent.mkdir(parents=True, exist_ok=True)
-    margins = {"top": "15mm", "bottom": "15mm", "left": "15mm", "right": "15mm"}
+    margins = (
+        {"top": "0", "bottom": "0", "left": "0", "right": "0"}
+        if _html_has_at_page(html_source, is_file=is_file)
+        else {"top": "12mm", "bottom": "12mm", "left": "12mm", "right": "12mm"}
+    )
+    use_css_page = margins["top"] == "0"
     pw_error = ""
 
     # 1. Primary: Playwright Chromium
@@ -132,6 +149,7 @@ def compile_html_to_pdf(
                     print_background=True,
                     landscape=landscape,
                     margin=margins,
+                    prefer_css_page_size=use_css_page,
                 )
             finally:
                 browser.close()
@@ -593,3 +611,304 @@ def build_pptx_deck(
         page_count=len(prs.slides),
         log=f"Built {len(prs.slides)} slide(s) with theme '{chosen_theme}'.",
     )
+
+
+TINYTEX_VERIFIED_PACKAGES: tuple[str, ...] = (
+    "geometry",
+    "enumitem",
+    "xcolor",
+    "hyperref",
+    "tabularx",
+    "lmodern",
+    "helvet",
+    "parskip",
+    "fancyhdr",
+)
+
+_CLASSIC_CV_TEMPLATE: str = r"""\documentclass[10.5pt,a4paper]{article}
+
+\usepackage[top=12mm, bottom=12mm, left=14mm, right=14mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{tabularx}
+\usepackage{parskip}
+\usepackage[hidelinks]{hyperref}
+
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{1.5pt}
+
+\newcommand{\rSection}[1]{%
+  \par\addvspace{7pt}%
+  \noindent{\fontsize{10.5}{12}\selectfont\bfseries\MakeUppercase{#1}}\par
+  \vspace{2pt}\hrule height 0.6pt\vspace{4pt}%
+}
+
+\newcommand{\cvitemrow}[2]{%
+  \noindent\begin{tabularx}{\textwidth}{@{}X r@{}}
+    \textbf{#1} & \textit{\small #2} \\
+  \end{tabularx}\vspace{-2pt}%
+}
+
+\newenvironment{cvbullets}{%
+  \begin{itemize}[leftmargin=13pt, itemsep=1.2pt, parsep=0pt, topsep=1.5pt]%
+  \small%
+}{%
+  \end{itemize}\vspace{2pt}%
+}
+
+\begin{document}
+
+% -------------------- HEADER --------------------
+\begin{center}
+  {\LARGE\bfseries YOUR FULL NAME}\\[4pt]
+  {\small
+    City, Country $\diamond$ +60 12 345 6789 $\diamond$
+    \href{mailto:you@example.com}{you@example.com} $\diamond$
+    \href{https://linkedin.com/in/yourprofile}{linkedin.com/in/yourprofile} $\diamond$
+    \href{https://github.com/yourhandle}{github.com/yourhandle}%
+  }
+\end{center}
+\vspace{1pt}
+
+% -------------------- EDUCATION --------------------
+\rSection{Education}
+\cvitemrow{Xiamen University Malaysia, Sepang, Malaysia}{Sep 2024 -- Present}
+{\small B.Eng. in Data Science \& Engineering \textbar{} CGPA: X.XX / 4.00}\\[1pt]
+{\small\textbf{Relevant Coursework:} Statistical Programming (R), Data Mining, Deep Learning, Regression Analysis, Cloud Computing.}
+
+% -------------------- EXPERIENCE --------------------
+\rSection{Experience}
+\cvitemrow{Data Science Intern -- Example Tech, Kuala Lumpur}{Jan 2026 -- Mar 2026}
+\begin{cvbullets}
+  \item Built automated ETL and model evaluation pipelines in Python and SQL, cutting weekly reporting turnaround by 40\%.
+  \item Trained and validated predictive models (PyTorch, scikit-learn) and delivered stakeholder KPI dashboards.
+\end{cvbullets}
+
+% -------------------- PROJECTS --------------------
+\rSection{Projects}
+\cvitemrow{UniMate Desktop AI Study Agent (Team Size: 4)}{\href{https://github.com/yourhandle}{GitHub}}
+\begin{cvbullets}
+  \item Engineered a multi-agent desktop assistant in Python, LangGraph, and PySide6 with offline speech recognition and PDF/LaTeX compilation.
+  \item Designed structured career document tooling supporting LaTeX and CSS-paged HTML exports with live desktop preview.
+\end{cvbullets}
+
+\cvitemrow{Predictive Analytics Capstone}{\href{https://github.com/yourhandle}{Repository}}
+\begin{cvbullets}
+  \item Processed 250k+ records with feature engineering and gradient boosting, improving F1-score by 11\% over baseline.
+\end{cvbullets}
+
+% -------------------- TECHNICAL SKILLS --------------------
+\rSection{Technical Skills}
+{\small
+\textbf{Languages:} Python, R, SQL, C++, LaTeX \quad $\diamond$ \quad
+\textbf{ML \& Data:} PyTorch, scikit-learn, pandas, NumPy\\[2pt]
+\textbf{Frameworks \& Tools:} LangGraph, FastAPI, Docker, Git, PySide6, Linux
+}
+
+\end{document}
+"""
+
+_ACADEMIC_CV_TEMPLATE: str = r"""\documentclass[10pt,a4paper]{article}
+
+\usepackage[top=12mm, bottom=12mm, left=14mm, right=14mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{tabularx}
+\usepackage{parskip}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{BannerBg}{HTML}{D9DCE1}
+\definecolor{InkDark}{HTML}{111827}
+\definecolor{MutedGray}{HTML}{374151}
+
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{2pt}
+
+\newcommand{\cvbanner}[1]{%
+  \par\addvspace{7pt}%
+  \noindent\colorbox{BannerBg}{%
+    \makebox[\dimexpr\textwidth-2\fboxsep\relax][l]{\fontsize{10}{11.5}\selectfont\bfseries\color{InkDark}\MakeUppercase{#1}}%
+  }\par\vspace{3pt}%
+}
+
+\newenvironment{cvbullets}{%
+  \begin{itemize}[leftmargin=14pt, itemsep=1.5pt, parsep=0pt, topsep=1.5pt]%
+  \small\color{InkDark}%
+}{%
+  \end{itemize}\vspace{1.5pt}%
+}
+
+\begin{document}
+
+% -------------------- HEADER --------------------
+\noindent
+\begin{tabularx}{\textwidth}{@{}p{34mm} X@{}}
+  \textbf{\large YOUR FULL NAME} & \textbf{Contact Details} \\
+  \textbf{Email-id} & \href{mailto:you@example.com}{you@example.com} \\
+  \textbf{Mobile No.} & +60 12 345 6789 \\
+  \textbf{Location} & Sepang, Selangor, Malaysia \\
+  \textbf{Profiles} & \href{https://linkedin.com/in/yourprofile}{linkedin.com/in/yourprofile} \textbar{} \href{https://github.com/yourhandle}{github.com/yourhandle} \\
+\end{tabularx}
+
+% -------------------- OBJECTIVE --------------------
+\cvbanner{Career Objective}
+{\small Motivated Data Science \& Engineering undergraduate seeking a research or engineering internship to apply statistical modeling, machine learning, and reliable software systems to real-world problems.}
+
+% -------------------- SKILLS --------------------
+\cvbanner{Technical \& Research Skills}
+\begin{cvbullets}
+  \item \textbf{Programming Languages:} Python, R, SQL, C++, \LaTeX
+  \item \textbf{Machine Learning \& Analytics:} PyTorch, scikit-learn, XGBoost, pandas, NumPy, Statistical Modeling
+  \item \textbf{Engineering \& Tooling:} Git, Docker, FastAPI, SQLite, Linux, PySide6
+  \item \textbf{Languages:} English (Fluent), [Additional Languages]
+\end{cvbullets}
+
+% -------------------- ACADEMIC DETAILS --------------------
+\cvbanner{Academic Details}
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}p{28mm} X p{44mm} c c@{}}
+  \hline
+  \textbf{Qualification} & \textbf{Specialization} & \textbf{Institute / University} & \textbf{Year} & \textbf{Result} \\
+  \hline
+  B.Eng. (Hons) & Data Science \& Engineering & Xiamen University Malaysia & 2024--2028 & X.XX/4.00 \\
+  Foundation / Pre-U & Science & [Institution Name] & 2023--2024 & X.XX/4.00 \\
+  High School & Science Stream & [School Name] & 2023 & [Grade] \\
+  \hline
+\end{tabularx}}
+
+% -------------------- INTERESTS --------------------
+\cvbanner{Fields of Interest}
+{\small Applied Machine Learning, Natural Language Processing, Distributed AI Systems, Data Engineering.}
+
+% -------------------- ACHIEVEMENTS & PROJECTS --------------------
+\cvbanner{Research Projects, Achievements \& Awards}
+\begin{cvbullets}
+  \item \textbf{UniMate Desktop AI Study Agent:} Architected a LangGraph multi-agent system with offline speech recognition and LaTeX/HTML document generation.
+  \item \textbf{AI Innovation Competition:} Developed full-stack desktop workflows tested end-to-end with verified tool execution.
+  \item \textbf{Academic Distinction:} Dean's List / Scholarship recipient for consistent academic performance.
+\end{cvbullets}
+
+\end{document}
+"""
+
+_MODERN_CV_TEMPLATE: str = r"""\documentclass[10.5pt,a4paper]{article}
+
+\usepackage[top=13mm, bottom=13mm, left=15mm, right=15mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[scaled=0.95]{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{tabularx}
+\usepackage{parskip}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{NavyAccent}{HTML}{1E3A8A}
+\definecolor{InkDark}{HTML}{111827}
+\definecolor{MutedGray}{HTML}{4B5563}
+
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{2pt}
+
+\newcommand{\cvsection}[1]{%
+  \par\addvspace{8pt}%
+  \noindent{\fontsize{10.5}{12}\selectfont\bfseries\color{NavyAccent}\MakeUppercase{#1}}\par
+  \vspace{1.5pt}{\color{NavyAccent}\hrule height 0.8pt}\vspace{4pt}%
+}
+
+\newcommand{\cvheading}[2]{%
+  \noindent\begin{tabularx}{\textwidth}{@{}X r@{}}
+    \textbf{\color{InkDark}#1} & {\small\color{MutedGray}#2} \\
+  \end{tabularx}\vspace{-2pt}
+}
+
+\newcommand{\cvsubheading}[2]{%
+  \noindent\begin{tabularx}{\textwidth}{@{}X r@{}}
+    \textit{\small\color{InkDark}#1} & \textit{\small\color{MutedGray}#2} \\
+  \end{tabularx}\vspace{1pt}
+}
+
+\newenvironment{cvbullets}{%
+  \begin{itemize}[leftmargin=12pt, itemsep=1.5pt, parsep=0pt, topsep=1.5pt]%
+  \small\color{InkDark}%
+}{%
+  \end{itemize}\vspace{2pt}%
+}
+
+\begin{document}
+
+% -------------------- HEADER --------------------
+\begin{center}
+  {\LARGE\bfseries\color{InkDark} YOUR FULL NAME}\\[4pt]
+  {\small\color{MutedGray}
+    Sepang, Malaysia \;\textbar{}\; +60 12 345 6789 \;\textbar{}\;
+    \href{mailto:you@example.com}{you@example.com} \;\textbar{}\;
+    \href{https://linkedin.com/in/yourprofile}{linkedin.com/in/yourprofile} \;\textbar{}\;
+    \href{https://github.com/yourhandle}{github.com/yourhandle}%
+  }
+\end{center}
+\vspace{2pt}
+
+% -------------------- SUMMARY --------------------
+\cvsection{Profile Summary}
+{\small Concise 2--3 sentence summary highlighting your degree, core technical strengths, measurable project outcomes, and target role.}
+
+% -------------------- EDUCATION --------------------
+\cvsection{Education}
+\cvheading{Xiamen University Malaysia}{Sep 2024 -- Present}
+\cvsubheading{B.Eng. in Data Science \& Engineering}{Sepang, Malaysia}
+\begin{cvbullets}
+  \item \textbf{Relevant Coursework:} Statistical Programming (R), Data Mining, Deep Learning, Regression Analysis, Cloud Computing.
+\end{cvbullets}
+
+% -------------------- EXPERIENCE --------------------
+\cvsection{Experience}
+\cvheading{Data Science Intern, Example Tech}{Jan 2026 -- Mar 2026}
+\cvsubheading{Kuala Lumpur, Malaysia}{Remote / Hybrid}
+\begin{cvbullets}
+  \item Built end-to-end ETL and evaluation pipelines in Python and SQL, reducing reporting turnaround by 40\%.
+  \item Trained and validated predictive models (PyTorch, scikit-learn) and presented KPI insights to stakeholders.
+\end{cvbullets}
+
+% -------------------- PROJECTS --------------------
+\cvsection{Selected Projects}
+\cvheading{UniMate Desktop AI Study Agent}{\href{https://github.com/yourhandle}{GitHub}}
+\begin{cvbullets}
+  \item Engineered a multi-agent desktop assistant in Python, LangGraph, and PySide6 with offline speech recognition and PDF/LaTeX compilation.
+\end{cvbullets}
+
+% -------------------- SKILLS --------------------
+\cvsection{Technical Skills}
+{\small
+\textbf{Languages:} Python, R, SQL, C++, LaTeX \quad\textbar{}\quad
+\textbf{ML \& Data:} PyTorch, scikit-learn, pandas, NumPy\\[2pt]
+\textbf{Frameworks \& Tools:} LangGraph, FastAPI, Docker, Git, PySide6, Linux
+}
+
+\end{document}
+"""
+
+LATEX_CV_TEMPLATES: dict[str, str] = {
+    "classic": _CLASSIC_CV_TEMPLATE,
+    "academic": _ACADEMIC_CV_TEMPLATE,
+    "modern": _MODERN_CV_TEMPLATE,
+}
+
+LATEX_CV_TEMPLATE: str = LATEX_CV_TEMPLATES["classic"]
+
+
+def get_latex_cv_template(style: str = "classic") -> str:
+    """Return a verified 1-page TinyTeX LaTeX CV template ('classic', 'academic', or 'modern')."""
+    key = str(style or "classic").strip().lower()
+    return LATEX_CV_TEMPLATES.get(key, LATEX_CV_TEMPLATES["classic"])

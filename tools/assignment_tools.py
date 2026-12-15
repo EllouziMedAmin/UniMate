@@ -11,9 +11,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from core.docgen import (
+    LATEX_CV_TEMPLATES,
+    TINYTEX_VERIFIED_PACKAGES,
     build_pptx_deck,
     compile_html_to_pdf,
     compile_latex_to_pdf,
+    get_latex_cv_template,
 )
 from core.events import EventBus, EventType
 from core.memory import MemoryStore
@@ -172,24 +175,49 @@ def _emit(bus: Optional[EventBus], event_type: EventType, **payload: Any) -> Non
 
 # -- Markdown -> HTML / DOCX / PDF helpers -----------------------------------
 
-def _markdown_to_html(md_text: str, workspace_dir: Path) -> str:
-    """Convert basic Markdown (headings, lists, code blocks, paragraphs, local images) to HTML."""
+def _markdown_to_html(md_text: str, workspace_dir: Path, *, cv_style: bool = False) -> str:
+    """Convert Markdown (headings, links, tables, lists, rules, code blocks, images) to clean print HTML."""
     lines = (md_text or "").splitlines()
-    out: list[str] = [
-        "<html><head><style>",
-        "body { font-family: Helvetica, Arial, sans-serif; font-size: 10.5pt; line-height: 1.45; color: #18181b; }",
-        "h1 { font-size: 18pt; margin-top: 12pt; margin-bottom: 6pt; }",
-        "h2 { font-size: 14pt; margin-top: 10pt; margin-bottom: 4pt; }",
-        "h3 { font-size: 12pt; margin-top: 8pt; margin-bottom: 4pt; }",
-        "pre { background: #f4f4f5; padding: 8pt; font-family: Courier, monospace; font-size: 9pt; }",
-        "code { font-family: Courier, monospace; font-size: 9.5pt; }",
-        "img { max-width: 100%; height: auto; margin: 8pt 0; }",
-        "table { border-collapse: collapse; width: 100%; margin: 8pt 0; }",
-        "th, td { border: 1px solid #d4d4d8; padding: 4pt 6pt; text-align: left; }",
-        "</style></head><body>",
-    ]
+    if cv_style:
+        css = (
+            "@page { size: A4; margin: 13mm 15mm; }\n"
+            "body { font-family: 'Segoe UI', 'Helvetica Neue', Arial, sans-serif; font-size: 9.8pt; line-height: 1.38; color: #111827; margin: 0; }\n"
+            "h1 { font-size: 19pt; margin: 0 0 3pt 0; text-align: center; color: #0f172a; letter-spacing: 0.3px; }\n"
+            "h1 + p { text-align: center; color: #475569; font-size: 9.2pt; margin: 0 0 10pt 0; }\n"
+            "h2, h3 { font-size: 10.5pt; text-transform: uppercase; letter-spacing: 0.8px; color: #1e3a8a; border-bottom: 1.2pt solid #1e3a8a; padding-bottom: 2pt; margin: 10pt 0 5pt 0; }\n"
+            "p { margin: 2pt 0 4pt 0; }\n"
+            "ul { margin: 2pt 0 6pt 14pt; padding: 0; }\n"
+            "li { margin: 1.5pt 0; }\n"
+            "a { color: #1d4ed8; text-decoration: none; }\n"
+            "hr { border: none; border-top: 1px solid #cbd5e1; margin: 8pt 0; }\n"
+            "table { border-collapse: collapse; width: 100%; margin: 6pt 0; }\n"
+            "th, td { border: 1px solid #cbd5e1; padding: 3pt 6pt; text-align: left; font-size: 9.2pt; }\n"
+            "th { background: #f1f5f9; color: #0f172a; }\n"
+            "code { font-family: Consolas, monospace; font-size: 9pt; background: #f1f5f9; padding: 1pt 3pt; border-radius: 2pt; }\n"
+        )
+    else:
+        css = (
+            "@page { size: A4; margin: 15mm 16mm; }\n"
+            "body { font-family: 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 10.2pt; line-height: 1.48; color: #18181b; margin: 0; }\n"
+            "h1 { font-size: 18pt; color: #0f172a; margin: 0 0 6pt 0; border-bottom: 1.5pt solid #e2e8f0; padding-bottom: 4pt; }\n"
+            "h2 { font-size: 13.5pt; color: #1e3a8a; margin: 11pt 0 4pt 0; }\n"
+            "h3 { font-size: 11.2pt; color: #1e293b; margin: 9pt 0 3pt 0; }\n"
+            "p { margin: 3pt 0 6pt 0; }\n"
+            "ul { margin: 3pt 0 6pt 16pt; padding: 0; }\n"
+            "li { margin: 2pt 0; }\n"
+            "a { color: #1d4ed8; text-decoration: none; }\n"
+            "hr { border: none; border-top: 1px solid #cbd5e1; margin: 10pt 0; }\n"
+            "pre { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4pt; padding: 8pt; font-family: Consolas, monospace; font-size: 8.8pt; }\n"
+            "code { font-family: Consolas, monospace; font-size: 9pt; background: #f1f5f9; padding: 1pt 3pt; border-radius: 2pt; }\n"
+            "img { max-width: 100%; height: auto; margin: 8pt 0; }\n"
+            "table { border-collapse: collapse; width: 100%; margin: 8pt 0; }\n"
+            "th, td { border: 1px solid #d4d4d8; padding: 4pt 6pt; text-align: left; }\n"
+            "th { background: #f1f5f9; font-weight: 600; }\n"
+        )
+    out: list[str] = ["<html><head><style>", css, "</style></head><body>"]
     in_code = False
     in_list = False
+    in_table = False
     code_buf: list[str] = []
 
     def _close_list() -> None:
@@ -197,6 +225,12 @@ def _markdown_to_html(md_text: str, workspace_dir: Path) -> str:
         if in_list:
             out.append("</ul>")
             in_list = False
+
+    def _close_table() -> None:
+        nonlocal in_table
+        if in_table:
+            out.append("</tbody></table>")
+            in_table = False
 
     def _inline(text: str) -> str:
         def _img_sub(m: re.Match[str]) -> str:
@@ -211,18 +245,22 @@ def _markdown_to_html(md_text: str, workspace_dir: Path) -> str:
                 pass
             return f"<em>[Image: {alt or html.escape(src)}]</em>"
 
-        # Temporarily protect images, then escape HTML
         placeholders: dict[str, str] = {}
         idx = 0
 
-        def _stash_img(m: re.Match[str]) -> str:
+        def _stash(val: str) -> str:
             nonlocal idx
-            key = f"__IMG_{idx}__"
+            key = f"\ue000TOK{idx}\ue001"
             idx += 1
-            placeholders[key] = _img_sub(m)
+            placeholders[key] = val
             return key
 
-        stashed = _MD_IMAGE_RE.sub(_stash_img, text)
+        stashed = _MD_IMAGE_RE.sub(lambda m: _stash(_img_sub(m)), text)
+        stashed = re.sub(
+            r"\[([^\]]+)\]\((https?://[^)\s]+|mailto:[^)\s]+)\)",
+            lambda m: _stash(f'<a href="{html.escape(m.group(2), quote=True)}">{html.escape(m.group(1))}</a>'),
+            stashed,
+        )
         escaped = html.escape(stashed)
         escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
         escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
@@ -235,6 +273,7 @@ def _markdown_to_html(md_text: str, workspace_dir: Path) -> str:
         stripped = line.strip()
         if stripped.startswith("```"):
             _close_list()
+            _close_table()
             if in_code:
                 out.append(f"<pre>{html.escape(chr(10).join(code_buf))}</pre>")
                 code_buf.clear()
@@ -248,8 +287,29 @@ def _markdown_to_html(md_text: str, workspace_dir: Path) -> str:
 
         if not stripped:
             _close_list()
+            _close_table()
             continue
 
+        if re.match(r"^(?:-{3,}|\*{3,}|_{3,})$", stripped):
+            _close_list()
+            _close_table()
+            out.append("<hr/>")
+            continue
+
+        if re.match(r"^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$", stripped):
+            continue
+
+        if stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2:
+            _close_list()
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if not in_table:
+                out.append("<table><thead><tr>" + "".join(f"<th>{_inline(c)}</th>" for c in cells) + "</tr></thead><tbody>")
+                in_table = True
+            else:
+                out.append("<tr>" + "".join(f"<td>{_inline(c)}</td>" for c in cells) + "</tr>")
+            continue
+
+        _close_table()
         if stripped.startswith("### "):
             _close_list()
             out.append(f"<h3>{_inline(stripped[4:])}</h3>")
@@ -259,11 +319,12 @@ def _markdown_to_html(md_text: str, workspace_dir: Path) -> str:
         elif stripped.startswith("# "):
             _close_list()
             out.append(f"<h1>{_inline(stripped[2:])}</h1>")
-        elif stripped.startswith(("- ", "* ")):
+        elif stripped.startswith(("- ", "* ")) or re.match(r"^\d+[.)]\s+", stripped):
+            item_txt = stripped[2:] if stripped.startswith(("- ", "* ")) else re.sub(r"^\d+[.)]\s+", "", stripped)
             if not in_list:
                 out.append("<ul>")
                 in_list = True
-            out.append(f"<li>{_inline(stripped[2:])}</li>")
+            out.append(f"<li>{_inline(item_txt)}</li>")
         else:
             _close_list()
             out.append(f"<p>{_inline(stripped)}</p>")
@@ -271,6 +332,7 @@ def _markdown_to_html(md_text: str, workspace_dir: Path) -> str:
     if in_code and code_buf:
         out.append(f"<pre>{html.escape(chr(10).join(code_buf))}</pre>")
     _close_list()
+    _close_table()
     out.append("</body></html>")
     return "\n".join(out)
 
@@ -406,6 +468,20 @@ def build_assignment_tools(
         op = str(args["op"]).strip().lower()
         thread_id = str(args.get("thread_id", "")).strip()
         ws_dir = resolve_workspace_dir(base_data_dir, course_code, assign_id)
+
+        if op == "get_cv_template":
+            style = str(args.get("style") or "classic").strip().lower()
+            chosen_style = style if style in LATEX_CV_TEMPLATES else "classic"
+            return ToolResult(
+                ok=True,
+                summary=f"Loaded verified 1-page TinyTeX LaTeX CV template ('{chosen_style}').",
+                data={
+                    "template": get_latex_cv_template(chosen_style),
+                    "style": chosen_style,
+                    "available_styles": list(LATEX_CV_TEMPLATES.keys()),
+                    "verified_packages": list(TINYTEX_VERIFIED_PACKAGES),
+                },
+            )
 
         if op == "init":
             existed = ws_dir.exists()
@@ -543,6 +619,20 @@ def build_assignment_tools(
 
     def _undo_workspace_file_op(undo: dict[str, Any]) -> str:
         op = undo.get("op", "")
+        if op == "get_cv_template":
+            style = str(args.get("style") or "classic").strip().lower()
+            chosen_style = style if style in LATEX_CV_TEMPLATES else "classic"
+            return ToolResult(
+                ok=True,
+                summary=f"Loaded verified 1-page TinyTeX LaTeX CV template ('{chosen_style}').",
+                data={
+                    "template": get_latex_cv_template(chosen_style),
+                    "style": chosen_style,
+                    "available_styles": list(LATEX_CV_TEMPLATES.keys()),
+                    "verified_packages": list(TINYTEX_VERIFIED_PACKAGES),
+                },
+            )
+
         if op == "init":
             return "Workspace init noted (non-destructive undo)."
         abs_path = Path(undo["abs_path"])
@@ -1328,6 +1418,20 @@ def build_assignment_tools(
     def _career_workspace_op(args: dict[str, Any]) -> ToolResult:
         op = str(args.get("op") or "").strip().lower()
 
+        if op == "get_cv_template":
+            style = str(args.get("style") or "classic").strip().lower()
+            chosen_style = style if style in LATEX_CV_TEMPLATES else "classic"
+            return ToolResult(
+                ok=True,
+                summary=f"Loaded verified 1-page TinyTeX LaTeX CV template ('{chosen_style}').",
+                data={
+                    "template": get_latex_cv_template(chosen_style),
+                    "style": chosen_style,
+                    "available_styles": list(LATEX_CV_TEMPLATES.keys()),
+                    "verified_packages": list(TINYTEX_VERIFIED_PACKAGES),
+                },
+            )
+
         if op == "init":
             existed = career_dir.exists()
             career_dir.mkdir(parents=True, exist_ok=True)
@@ -1432,7 +1536,7 @@ def build_assignment_tools(
                 page_count = res.page_count
             elif ext in {".md", ".markdown", ".txt"}:
                 md_text = target.read_text(encoding="utf-8", errors="replace")
-                html_str = _markdown_to_html(md_text, career_dir)
+                html_str = _markdown_to_html(md_text, career_dir, cv_style=True)
                 res = compile_html_to_pdf(html_str, out_file, is_file=False)
                 if res.ok:
                     engine_used = res.engine
@@ -1584,9 +1688,9 @@ def build_assignment_tools(
         ToolSpec(
             name="report_build_document",
             description=(
-                "Compile a document source (.md, .tex, .html, or slide .json) from an assignment workspace OR "
-                "data/career/ (or pass inline 'source_content' directly) into a real .pdf (TinyTeX/Chromium), .docx, "
-                "or .pptx deck."
+                "Compile a document source (.html, .tex, .md, or slide .json) from a workspace OR data/career/ "
+                "(or pass inline 'source_content') into .pdf, .docx, or .pptx. Prefer styled HTML->PDF for visual "
+                "reports/proposals/briefs, LaTeX (.tex) for CVs/academic papers, and JSON for .pptx decks."
             ),
             parameters={
                 "type": "object",
@@ -1624,19 +1728,24 @@ def build_assignment_tools(
         ToolSpec(
             name="career_workspace_op",
             description=(
-                "Manage the student's private career/CV workspace (data/career/): read base CV/resume/profile "
-                "(.tex, .md, .pdf, .docx), write or patch tailored CVs/cover letters, and compile .tex, .html, or .md "
-                "directly into PDF (via TinyTeX/Chromium) or DOCX under data/career/tailored/."
+                "Manage the student's private career/CV workspace (data/career/): use op='get_cv_template' for our "
+                "verified 1-page TinyTeX LaTeX CV template, read/write/patch CV files (.tex, .md, .html, .pdf, .docx), "
+                "and compile .tex (preferred for CVs), .html, or .md directly into PDF or DOCX under data/career/tailored/."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "op": {
                         "type": "string",
-                        "enum": ["init", "list", "read", "write", "patch", "compile_cv"],
+                        "enum": ["init", "list", "read", "write", "patch", "compile_cv", "get_cv_template"],
                         "description": "Career workspace operation.",
                     },
                     "rel_path": {"type": "string", "description": "Relative path inside data/career/."},
+                    "style": {
+                        "type": "string",
+                        "enum": ["classic", "academic", "modern"],
+                        "description": "Optional CV LaTeX template style for get_cv_template (default 'classic').",
+                    },
                     "content": {"type": "string", "description": "Full text (for write)."},
                     "target": {"type": "string", "description": "Exact snippet to replace (for patch)."},
                     "replacement": {"type": "string", "description": "Replacement text (for patch)."},

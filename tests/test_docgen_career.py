@@ -413,3 +413,115 @@ def test_long_term_memory_threads_and_ui_preview_attach() -> None:
             win.close()
         finally:
             mem.close()
+
+
+
+def test_latex_cv_template_compiles_with_tinytex_and_nonblocking_ui() -> None:
+    import shutil
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from tools.assignment_tools import _markdown_to_html
+    from ui.companion_window import MascotWindow
+
+    _app = QApplication.instance() or QApplication([])
+
+    # 1. Markdown links render as proper anchor tags (never raw [label](url)) in cv_style HTML
+    html_cv = _markdown_to_html(
+        "# Jane Doe\n[LinkedIn](https://linkedin.com/in/janedoe) | [GitHub](https://github.com/janedoe)\n\n### SKILLS\n- Python\n",
+        Path("."),
+        cv_style=True,
+    )
+    assert '<a href="https://linkedin.com/in/janedoe">LinkedIn</a>' in html_cv
+    assert "[LinkedIn](" not in html_cv
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        mem = MemoryStore(tmp / "cv_tmpl.db")
+        try:
+            bus = EventBus()
+            reg = ToolRegistry()
+            reg.register_many(build_assignment_tools(mem, data_dir=tmp, bus=bus))
+            pol = PolicyEngine(mem, reg, bus)
+
+            # 2. get_cv_template returns verified TinyTeX LaTeX free of missing/broken packages
+            has_latex = find_latex_binary("auto") is not None
+            pdf_out = tmp / "dummy.pdf"
+            if not has_latex:
+                pdf_out.write_bytes(b"%PDF-1.4\n")
+            step_idx = 1
+            for style in ("classic", "academic", "modern"):
+                r_tmpl = pol.execute_or_queue(
+                    "career_workspace_op", {"op": "get_cv_template", "style": style}, run_id="r_tpl", step=step_idx
+                )
+                step_idx += 1
+                assert r_tmpl.status == "executed"
+                data = r_tmpl.llm_payload["data"]
+                assert data["style"] == style
+                assert set(data["available_styles"]) == {"classic", "academic", "modern"}
+                tex = data["template"]
+                assert "\\documentclass" in tex
+                assert "fontawesome5" not in tex and "microtype" not in tex and "titlesec" not in tex
+
+                if has_latex:
+                    rel_tex = f"{style}_cv.tex"
+                    r_w = pol.execute_or_queue(
+                        "career_workspace_op",
+                        {"op": "write", "rel_path": rel_tex, "content": tex},
+                        run_id="r_tpl",
+                        step=step_idx,
+                    )
+                    step_idx += 1
+                    assert r_w.status == "executed"
+                    r_cmp = pol.execute_or_queue(
+                        "career_workspace_op",
+                        {"op": "compile_cv", "rel_path": rel_tex, "output_name": f"{style}_CV.pdf"},
+                        run_id="r_tpl",
+                        step=step_idx,
+                    )
+                    step_idx += 1
+                    assert r_cmp.status == "executed", f"{style} failed: {r_cmp.summary}"
+                    pdf_out = Path(r_cmp.llm_payload["data"]["abs_path"])
+                    assert pdf_out.is_file() and pdf_out.read_bytes()[:5] == b"%PDF-"
+                    assert r_cmp.llm_payload["data"]["page_count"] == 1
+
+            # 3. Inline New Conversation card & non-modal side-by-side preview window never freeze UI
+            win = MascotWindow(initial_size=112, runtime=None)
+            win.runtime = SimpleNamespace(
+                memory=mem,
+                config=SimpleNamespace(root_dir=tmp, data_dir=tmp),
+                registry=reg,
+                provider=SimpleNamespace(provider_id="test", model_name="fake"),
+                speech=SimpleNamespace(is_loaded=False),
+                watcher=SimpleNamespace(enabled=True),
+                lecture_mgr=SimpleNamespace(is_recording=False),
+                tts=SimpleNamespace(is_speaking=False, default_voice="Kore"),
+                get_moodle_status=lambda: {"configured": False},
+                get_active_thread_id=lambda: str(mem.get_pref("active_thread_id", "default") or "default"),
+                list_conversations=lambda: mem.list_conversations(),
+                new_conversation=lambda title="New conversation", theme="General": (
+                    mem.set_pref("active_thread_id", mem.create_conversation(title=title, theme=theme)["id"])
+                ),
+                switch_conversation=lambda tid: mem.list_messages(limit=30, thread_id=tid),
+                list_long_term_memories=lambda: mem.list_user_memories(),
+            )
+            d = win.drawer
+            d.show()
+            assert d.new_thread_bar.isHidden()
+            d.btn_new_thread.click()
+            assert not d.new_thread_bar.isHidden()
+            d.inp_new_title.setText("LaTeX Resume")
+            d.cmb_new_theme.setCurrentIndex(max(0, d.cmb_new_theme.findData("Career & CV")))
+            d.btn_nt_create.click()
+            assert d.new_thread_bar.isHidden()
+            assert "LaTeX Resume" in d.cmb_thread.currentText()
+
+            if pdf_out.name != "dummy.pdf":
+                prev_win = d._open_file_preview(pdf_out)
+                assert prev_win.isModal() is False
+                assert bool(prev_win.windowFlags() & Qt.WindowStaysOnTopHint)
+                assert prev_win in d._preview_windows
+                prev_win.close()
+
+            win.close()
+        finally:
+            mem.close()
