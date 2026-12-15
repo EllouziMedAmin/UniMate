@@ -304,6 +304,37 @@ def _render_math_html(formula: str, *, display: bool, max_w: int = 305) -> str:
     )
 
 
+_PRE_HTML_RE = re.compile(r"<pre>[\s\S]*?</pre>")
+_INLINE_HTML_CODE_RE = re.compile(r"<code>([^<]+)</code>")
+_INLINE_HTML_LINK_RE = re.compile(r"(<a\b[^>]*>)([^<]+)(</a>)")
+_BREAK_CHARS_RE = re.compile(r"(\\|/|_|[?]|&amp;)")
+
+
+def _add_zws_breaks(inner: str) -> str:
+    if len(inner) <= 28:
+        return inner
+    return _BREAK_CHARS_RE.sub(r"\1&#8203;", inner)
+
+
+def _inject_soft_breaks(html_body: str) -> str:
+    """Allow Qt RichText to wrap long file paths and URLs inside inline code/links without clipping."""
+    if not html_body:
+        return html_body
+    pre_blocks: dict[str, str] = {}
+
+    def _stash_pre(m: re.Match[str]) -> str:
+        k = f"\ue000PRE{len(pre_blocks)}\ue001"
+        pre_blocks[k] = m.group(0)
+        return k
+
+    out = _PRE_HTML_RE.sub(_stash_pre, html_body)
+    out = _INLINE_HTML_CODE_RE.sub(lambda m: f"<code>{_add_zws_breaks(m.group(1))}</code>", out)
+    out = _INLINE_HTML_LINK_RE.sub(lambda m: f"{m.group(1)}{_add_zws_breaks(m.group(2))}{m.group(3)}", out)
+    for k, val in pre_blocks.items():
+        out = out.replace(k, val)
+    return out
+
+
 def _render_markdown_latex_html(text: str, *, css: str, max_math_w: int) -> str:
     """Shared Markdown + LaTeX -> Qt RichText HTML pipeline."""
     raw = text or ""
@@ -352,6 +383,8 @@ def _render_markdown_latex_html(text: str, *, css: str, max_math_w: int) -> str:
         )
     else:  # pragma: no cover
         html_body = "<p>" + html.escape(protected).replace("\n", "<br/>") + "</p>"
+
+    html_body = _inject_soft_breaks(html_body)
 
     # 5. Substitute rendered LaTeX images / Unicode fallbacks.
     for key, (expr, display) in math_tokens.items():

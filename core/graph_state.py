@@ -59,6 +59,8 @@ SUBGRAPH_TOOLS: dict[RouteName, tuple[str, ...]] = {
         "web_fetch_page",
         "career_workspace_op",
         "paste_to_active_window",
+        "report_build_document",
+        "style_calibrate_text",
     ),
     "assignment": (
         "moodle_status",

@@ -164,7 +164,11 @@ def build_subgraph_system_prompt(
     now_str = datetime.now().strftime("%A, %Y-%m-%d %H:%M")
     assist_mode: str = str(state.get("assist_mode") or ("do_then_teach" if config.socratic_default else "direct"))
     scope_focus = {
-        "course": "You are the Course & Schedule specialist. Use your bound Moodle, calendar, and course search tools.",
+        "course": (
+            "You are the Student & Career Companion specialist. Handle Moodle courses/deadlines, schedules, "
+            "live web search, career & CV/resume/cover-letter drafting, document compilation (.pdf/.docx/.pptx), "
+            "email drafting, and general study Q&A."
+        ),
         "assignment": "You are the Assignment specialist. Inspect specs/rubrics, read pages, search slides, and never claim unconfirmed uploads succeeded.",
         "lecture": "You are the Lecture Notes & Study specialist. Manage recordings, transcripts, bookmarks, notes, and flashcards.",
     }[scope_name]
@@ -190,6 +194,12 @@ def build_subgraph_system_prompt(
         scope_focus,
         f"{mode_guidance} Cite [Course · File · Page/Timestamp] when referencing course materials.",
         "When a tool returns status='pending_approval', never claim it ran; ask the student to approve or reject.",
+        (
+            "Keep responses natural and direct: NEVER expose internal tool names (such as career_workspace_op or web_search), "
+            "internal subgraph names, or internal critic labels. When the student asks to draft a CV/resume or cover letter "
+            "and the career folder has no existing CV, offer a crisp tailored starter template right away or ask briefly for "
+            "their education, projects, and skills instead of reporting an empty tool check."
+        ),
         manifest,
     ]
 

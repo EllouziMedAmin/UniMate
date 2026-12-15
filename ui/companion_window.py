@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizeGrip,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QStackedWidget,
@@ -684,6 +685,7 @@ class _CompanionDrawer(QWidget):
 
         self.chat_scroll = QScrollArea()
         self.chat_scroll.setWidgetResizable(True)
+        self.chat_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         inner = QWidget()
         self.chat_layout = QVBoxLayout(inner)
         self.chat_layout.setContentsMargins(0, 2, 3, 2)
@@ -783,6 +785,7 @@ class _CompanionDrawer(QWidget):
             cl.setContentsMargins(10, 7, 10, 7)
             self._stream_label = QLabel("")
             self._stream_label.setWordWrap(True)
+            self._stream_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             self._stream_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
             cl.addWidget(self._stream_label)
             self._stream_run = run_id
@@ -860,6 +863,7 @@ class _CompanionDrawer(QWidget):
             body.setOpenExternalLinks(True)
             body.setTextInteractionFlags(Qt.TextBrowserInteraction)
         body.setWordWrap(True)
+        body.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         cl.addWidget(body)
 
         if not is_user:

@@ -24,12 +24,39 @@ from .graph_memory import trim_for_context
 from .graph_state import SupervisorState
 
 
+_NON_ASSIGNMENT_TOOLS = frozenset({
+    "career_workspace_op",
+    "web_search",
+    "web_fetch_page",
+    "email_draft",
+    "paste_to_active_window",
+})
+
+
 def should_run_socratic_debrief(state: SupervisorState) -> bool:
     """Return True when `do_then_teach` assignment execution should finish with `socratic_debrief`."""
     if str(state.get("pending_approval_id") or "").strip():
         return False
     if str(state.get("assist_mode") or "do_then_teach") != "do_then_teach":
         return False
+
+    turn_tools: set[str] = set()
+    for msg in current_turn_messages(list(state.get("messages") or [])):
+        for tc in getattr(msg, "tool_calls", None) or ():
+            name = str(tc.get("name") or "").strip() if isinstance(tc, Mapping) else str(getattr(tc, "name", "") or "").strip()
+            if name:
+                turn_tools.add(name)
+        tname = str(getattr(msg, "name", "") or "").strip()
+        if tname and (isinstance(msg, ToolMessage) or getattr(msg, "type", "") == "tool"):
+            turn_tools.add(tname)
+    if (
+        turn_tools
+        and turn_tools <= _NON_ASSIGNMENT_TOOLS
+        and not str(state.get("active_assign_id") or "").strip()
+        and not state.get("rubric_items")
+    ):
+        return False
+
     cur_run_id = str(state.get("run_id") or "")
     last_exec = state.get("last_exec_result") or {}
     exec_run_id = str(last_exec.get("run_id") or "") if isinstance(last_exec, Mapping) else ""
@@ -169,28 +196,40 @@ def build_socratic_debrief_node(ctx: GraphNodeContext) -> Callable[[SupervisorSt
             ctx.bus,
             run_id=run_id,
             node="assignment.socratic_debrief",
-            label="Reviewing & preparing Socratic debrief...",
+            label="Wrapping up...",
             iter_num=int(state.get("critique_iter") or 0),
         )
 
         citations = extract_citations_from_context(state, ctx)
-        artifacts = state.get("artifacts") or {}
+        raw_artifacts = state.get("artifacts") or {}
+        if isinstance(raw_artifacts, Mapping) and run_id:
+            artifacts = {
+                k: v
+                for k, v in raw_artifacts.items()
+                if not isinstance(v, Mapping) or not str(v.get("run_id") or "").strip() or str(v.get("run_id")) == run_id
+            }
+        else:
+            artifacts = raw_artifacts
         rubric = state.get("rubric_items") or []
         fixes = [str(f).strip() for f in (state.get("blocking_fixes") or []) if str(f).strip()]
         last_exec = state.get("last_exec_result") or {}
+        exec_run_id = str(last_exec.get("run_id") or "") if isinstance(last_exec, Mapping) else ""
+        if isinstance(last_exec, Mapping) and run_id and exec_run_id and exec_run_id != run_id:
+            last_exec = {}
 
         manifest = str(state.get("workspace_manifest") or "").strip()
         running_summary = str(state.get("running_summary") or "").strip()
+        fixes_line = f"unresolved_fixes={json.dumps(fixes, ensure_ascii=False)}, " if fixes else ""
         debrief_sys_parts = [
             "You are UniMate's Socratic Debrief coach (`do_then_teach` mode).\n"
             "Produce a concise 3-part closing debrief:\n"
-            "1. **Verified Artifact Summary**: list verified files/outputs, execution results, and any unresolved critic fixes honestly.\n"
+            "1. **Verified Artifact Summary**: summarize only files/outputs created or verified in THIS turn using short filenames (not long folder paths). Never mention raw internal tool names or print 'Unresolved Critic Fixes: None'.\n"
             "2. **Conceptual Walkthrough**: explain the reasoning briefly using exact [Course · File · Page/Timestamp] citations.\n"
             "3. **Socratic Check**: ask 1-2 targeted check-for-understanding questions.\n"
             f"Verified context: artifacts={json.dumps(artifacts, ensure_ascii=False)}, "
             f"last_exec_result={json.dumps(last_exec, ensure_ascii=False)}, "
             f"rubric_items={json.dumps(rubric, ensure_ascii=False)}, "
-            f"unresolved_fixes={json.dumps(fixes, ensure_ascii=False)}, "
+            f"{fixes_line}"
             f"available_citations={json.dumps(citations, ensure_ascii=False)}."
         ]
         if manifest:

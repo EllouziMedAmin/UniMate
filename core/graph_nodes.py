@@ -98,8 +98,11 @@ _ROUTER_SYSTEM_PROMPT = (
     '"assist_mode_override": "" | "socratic" | "direct", '
     '"override_reason": ""}\n'
     "Subgraphs:\n"
-    '- "course": Moodle sync, courses, grades, announcements, messages/forums, calendar/timetable, study planning, general Q&A, email/screen-snip.\n'
-    '- "assignment": homework/lab/project briefs, rubrics, coding/sandbox execution, reports, style calibration, draft submission.\n'
+    '- "course": Moodle sync, courses, grades, announcements, messages/forums, calendar/timetable, study planning, '
+    "live web search, career/internships/jobs, CV/resume/cover letter drafting & document export (.pdf/.docx/.pptx), "
+    "email drafting, screen-snip, and general Q&A.\n"
+    '- "assignment": graded university coursework ONLY (homework, lab reports, coursework project briefs, rubrics, '
+    "sandbox code execution, Moodle draft submission).\n"
     '- "lecture": live lecture recording, transcripts, bookmarks, lecture notes, Anki flashcards.\n'
     "Mode override rules:\n"
     '- "socratic": only if the student explicitly asks for quiz-only, hints-only, or not to write code/answers.\n'
