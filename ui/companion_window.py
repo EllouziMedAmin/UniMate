@@ -54,6 +54,7 @@ from core.profile import (
     set_flag,
     update_profile,
 )
+from core.tts import GEMINI_TTS_VOICES, TTS_MODES
 from core.voice_commands import find_gtcrn_model
 
 from .mascot_canvas import MascotCanvas
@@ -695,7 +696,7 @@ class _CompanionDrawer(QWidget):
             self._stream_label.setTextInteractionFlags(Qt.TextBrowserInteraction)
             self._stream_label.setText(render_markdown_latex_html(text))
             card = self._end_stream()
-            self._attach_undo(card, undo_audits)
+            self._attach_card_actions(card, text, undo_audits)
             QTimer.singleShot(10, self._scroll_chat_bottom)
             return
         if not self._has_messages:
@@ -721,24 +722,74 @@ class _CompanionDrawer(QWidget):
         cl.addWidget(body)
 
         if not is_user:
-            self._attach_undo(card, undo_audits)
+            self._attach_card_actions(card, text, undo_audits)
 
         self.chat_layout.insertWidget(self.chat_layout.count() - 1, card)
         QTimer.singleShot(10, self._scroll_chat_bottom)
 
-    def _attach_undo(self, card: Optional[QFrame], undo_audits: Optional[list[str]]):
-        audits = [a for a in (undo_audits or []) if a]
-        if card is None or not audits:
+    def _attach_card_actions(self, card: Optional[QFrame], raw_text: str, undo_audits: Optional[list[str]]):
+        if card is None:
             return
-        urow = QHBoxLayout()
-        urow.addStretch(1)
-        aid = audits[-1]
-        btn_u = QPushButton("Undo", objectName="smallBtn")
-        btn_u.setCursor(Qt.PointingHandCursor)
-        btn_u.clicked.connect(lambda _c=False, i=aid: self.ctrl.undo_action(i))
-        urow.addWidget(btn_u)
-        card.layout().addLayout(urow)
-        self._undo_buttons[aid] = btn_u
+        audits = [a for a in (undo_audits or []) if a]
+        if not raw_text.strip() and not audits:
+            return
+        arow = QHBoxLayout()
+        arow.setSpacing(4)
+
+        if raw_text.strip():
+            btn_spk = QPushButton("🔊", objectName="smallBtn")
+            btn_spk.setToolTip("Read reply aloud (click again to stop)")
+            btn_spk.setCursor(Qt.PointingHandCursor)
+
+            def _on_speak(_c=False, txt=raw_text) -> None:
+                rt = self.ctrl.runtime
+                if rt is None or not hasattr(rt, "speak_text_async"):
+                    return
+                if getattr(rt, "tts", None) is not None and rt.tts.is_speaking:
+                    rt.stop_speaking()
+                else:
+                    rt.speak_text_async(txt)
+
+            btn_spk.clicked.connect(_on_speak)
+            arow.addWidget(btn_spk)
+
+            btn_copy = QPushButton("Copy", objectName="smallBtn")
+            btn_copy.setToolTip("Copy reply to clipboard")
+            btn_copy.setCursor(Qt.PointingHandCursor)
+
+            def _on_copy(_c=False, txt=raw_text, btn=btn_copy) -> None:
+                rt = self.ctrl.runtime
+                if rt is not None and hasattr(rt, "copy_text"):
+                    rt.copy_text(txt)
+                else:
+                    QApplication.clipboard().setText(txt)
+                btn.setText("Copied")
+                QTimer.singleShot(1400, lambda: btn.setText("Copy"))
+
+            btn_copy.clicked.connect(_on_copy)
+            arow.addWidget(btn_copy)
+
+            btn_paste = QPushButton("Paste", objectName="smallBtn")
+            btn_paste.setToolTip("Paste reply into your last active app/form field")
+            btn_paste.setCursor(Qt.PointingHandCursor)
+
+            def _on_paste(_c=False, txt=raw_text) -> None:
+                rt = self.ctrl.runtime
+                if rt is not None and hasattr(rt, "paste_text_async"):
+                    rt.paste_text_async(txt)
+
+            btn_paste.clicked.connect(_on_paste)
+            arow.addWidget(btn_paste)
+
+        arow.addStretch(1)
+        if audits:
+            aid = audits[-1]
+            btn_u = QPushButton("Undo", objectName="smallBtn")
+            btn_u.setCursor(Qt.PointingHandCursor)
+            btn_u.clicked.connect(lambda _c=False, i=aid: self.ctrl.undo_action(i))
+            arow.addWidget(btn_u)
+            self._undo_buttons[aid] = btn_u
+        card.layout().addLayout(arow)
 
     def start_work(self, a: dict[str, Any]):
         """Dashboard / Assignments "Start Work": select it in Assignments and ask in Chat."""
@@ -976,7 +1027,25 @@ class _CompanionDrawer(QWidget):
         self.chk_gtcrn_denoise.toggled.connect(lambda on: self._set_flag(PREF_GTCRN, on))
         vl.addWidget(self.chk_voice_selection)
         vl.addWidget(self.chk_gtcrn_denoise)
-        vl.addWidget(QLabel("Runs on your CPU. No audio leaves this computer.", objectName="muted"))
+        vl.addWidget(QLabel("Speech recognition runs on your CPU. No audio leaves this PC.", objectName="muted"))
+
+        tts_row1 = QHBoxLayout()
+        tts_row1.addWidget(QLabel("Read replies aloud", objectName="muted"))
+        self.cmb_tts_mode = QComboBox()
+        for k, label in TTS_MODES.items():
+            self.cmb_tts_mode.addItem(label, userData=k)
+        self.cmb_tts_mode.currentIndexChanged.connect(self._on_tts_settings_changed)
+        tts_row1.addWidget(self.cmb_tts_mode, 1)
+        vl.addLayout(tts_row1)
+
+        tts_row2 = QHBoxLayout()
+        tts_row2.addWidget(QLabel("Voice", objectName="muted"))
+        self.cmb_tts_voice = QComboBox()
+        for v in GEMINI_TTS_VOICES:
+            self.cmb_tts_voice.addItem(v, userData=v)
+        self.cmb_tts_voice.currentIndexChanged.connect(self._on_tts_settings_changed)
+        tts_row2.addWidget(self.cmb_tts_voice, 1)
+        vl.addLayout(tts_row2)
         lay.addWidget(vc)
 
         # Status of local services
@@ -1027,7 +1096,7 @@ class _CompanionDrawer(QWidget):
         foot_row.addStretch(1)
         lay.addLayout(foot_row)
 
-        shortcuts = QLabel("Ctrl+Alt+U talk · Ctrl+Alt+L notes · Ctrl+Alt+B mark", objectName="muted")
+        shortcuts = QLabel("Ctrl+Alt+U talk · Ctrl+Alt+D dictate · Ctrl+Alt+L notes · Ctrl+Alt+B mark", objectName="muted")
         lay.addWidget(shortcuts)
         lay.addStretch(1)
 
@@ -1060,6 +1129,12 @@ class _CompanionDrawer(QWidget):
             chk.blockSignals(True)
             chk.setChecked(get_flag(mem, key, True) and chk.isEnabled())
             chk.blockSignals(False)
+        if hasattr(rt, "get_tts_settings"):
+            tts_cfg = rt.get_tts_settings()
+            for w, val in ((self.cmb_tts_mode, tts_cfg["tts_mode"]), (self.cmb_tts_voice, tts_cfg["tts_voice"])):
+                w.blockSignals(True)
+                w.setCurrentIndex(max(0, w.findData(val)))
+                w.blockSignals(False)
         st = rt.get_moodle_status()
         speech = "loaded" if rt.speech.is_loaded else "ready to load"
         integ = rt.get_integrations_status() if hasattr(rt, "get_integrations_status") else {}
@@ -1090,6 +1165,14 @@ class _CompanionDrawer(QWidget):
         rt = self.ctrl.runtime
         if rt is not None:
             set_flag(rt.memory, key, on)
+
+    def _on_tts_settings_changed(self, _idx: int = 0):
+        rt = self.ctrl.runtime
+        if rt is not None and hasattr(rt, "update_tts_settings"):
+            rt.update_tts_settings(
+                mode=str(self.cmb_tts_mode.currentData() or "voice_only"),
+                voice=str(self.cmb_tts_voice.currentData() or "Kore"),
+            )
 
     def refresh_moodle_settings(self):
         if self.ctrl.runtime is None:
@@ -1663,6 +1746,8 @@ class MascotWindow(QWidget):
         self._sync_dock_flags()
 
     def _open_drawer_tab(self, tab: str):
+        if self.runtime is not None and hasattr(self.runtime, "record_external_window"):
+            self.runtime.record_external_window()
         self.drawer.sync_controls()
         self.drawer.refresh_moodle_settings()
         self._reload_approvals()

@@ -8,6 +8,11 @@ import re
 from pathlib import Path
 from typing import Any, Optional
 
+from core.docgen import (
+    build_pptx_deck,
+    compile_html_to_pdf,
+    compile_latex_to_pdf,
+)
 from core.events import EventBus, EventType
 from core.memory import MemoryStore
 from core.style import (
@@ -647,9 +652,12 @@ def build_assignment_tools(
         output_format = str(args["output_format"]).strip().lower()
         output_name = str(args["output_name"]).strip()
         thread_id = str(args.get("thread_id", "")).strip()
+        theme = str(args.get("theme", "modern_dark")).strip().lower()
+        landscape = bool(args.get("landscape", False))
+        latex_engine = str(args.get("latex_engine", "auto")).strip().lower()
 
-        if output_format not in {"pdf", "docx"}:
-            msg = f"Unsupported output_format '{output_format}'. Expected 'pdf' or 'docx'."
+        if output_format not in {"pdf", "docx", "pptx"}:
+            msg = f"Unsupported output_format '{output_format}'. Expected 'pdf', 'docx', or 'pptx'."
             return ToolResult(ok=False, summary=msg, error=msg)
 
         ws_dir = resolve_workspace_dir(base_data_dir, course_code, assign_id)
@@ -658,7 +666,7 @@ def build_assignment_tools(
         except PathEscapeError as exc:
             return ToolResult(ok=False, summary=str(exc), error=str(exc))
         if not src_path.exists() or not src_path.is_file():
-            msg = f"Source Markdown not found: '{source_md_path}'."
+            msg = f"Source file not found: '{source_md_path}'."
             return ToolResult(ok=False, summary=msg, error=msg)
 
         clean_name = Path(output_name).name
@@ -673,14 +681,46 @@ def build_assignment_tools(
         prev_exists = out_path.exists() and out_path.is_file()
         prev_b64 = base64.b64encode(out_path.read_bytes()).decode("ascii") if prev_exists else ""
 
-        md_text = src_path.read_text(encoding="utf-8", errors="replace")
+        src_ext = src_path.suffix.lower()
+        engine_used = output_format
+        page_count = 0
         try:
-            if output_format == "pdf":
-                _build_pdf_report(md_text, ws_dir, out_path)
-            else:
+            if output_format == "pptx":
+                res = build_pptx_deck(src_path, out_path, workspace_dir=ws_dir, theme=theme)
+                if not res.ok:
+                    return ToolResult(ok=False, summary=res.error, error=res.error)
+                engine_used = res.engine
+                page_count = res.page_count
+            elif output_format == "docx":
+                md_text = src_path.read_text(encoding="utf-8", errors="replace")
                 _build_docx_report(md_text, ws_dir, out_path)
+                engine_used = "python-docx"
+            elif src_ext == ".tex":
+                res = compile_latex_to_pdf(src_path, out_path, engine=latex_engine)
+                if not res.ok:
+                    return ToolResult(ok=False, summary=res.error, data={"log": res.log}, error=res.error)
+                engine_used = res.engine
+                page_count = res.page_count
+            elif src_ext in {".html", ".htm"}:
+                res = compile_html_to_pdf(src_path, out_path, is_file=True, landscape=landscape)
+                if not res.ok:
+                    return ToolResult(ok=False, summary=res.error, error=res.error)
+                engine_used = res.engine
+                page_count = res.page_count
+            else:
+                md_text = src_path.read_text(encoding="utf-8", errors="replace")
+                html_str = _markdown_to_html(md_text, ws_dir)
+                base_href = ws_dir.resolve().as_uri().rstrip("/") + "/"
+                html_with_base = html_str.replace("<head>", f'<head><base href="{html.escape(base_href)}"/>', 1)
+                res = compile_html_to_pdf(html_with_base, out_path, is_file=False, landscape=landscape)
+                if res.ok:
+                    engine_used = res.engine
+                    page_count = res.page_count
+                else:
+                    _build_pdf_report(md_text, ws_dir, out_path)
+                    engine_used = "reportlab"
         except Exception as exc:
-            msg = f"Failed to build {output_format.upper()} report: {exc}"
+            msg = f"Failed to build {output_format.upper()} deliverable: {exc}"
             return ToolResult(ok=False, summary=msg, error=msg)
 
         size_kb = max(1, round(out_path.stat().st_size / 1024))
@@ -706,12 +746,14 @@ def build_assignment_tools(
         )
         return ToolResult(
             ok=True,
-            summary=f"Built {output_format.upper()} report '{rel_out}' ({size_kb} KB).",
+            summary=f"Built {output_format.upper()} deliverable '{rel_out}' via {engine_used} ({size_kb} KB).",
             data={
                 "output_path": str(out_path),
                 "rel_path": rel_out,
                 "size_kb": size_kb,
                 "format": output_format,
+                "engine": engine_used,
+                "page_count": page_count,
                 "sha256": digest,
                 "artifact_id": art.get("id", ""),
             },
@@ -916,6 +958,134 @@ def build_assignment_tools(
             )
         return f"Restored '{rel_path}' prior to style calibration."
 
+    # 6. career_workspace_op (CV, cover letter, and job-application profile) -
+    career_dir = (base_data_dir / "career").resolve()
+
+    def _career_tier(args: dict[str, Any]) -> RiskTier:
+        op = str(args.get("op", "list")).strip().lower()
+        return RiskTier.READ if op in {"list", "read"} else RiskTier.REVERSIBLE
+
+    def _career_workspace_op(args: dict[str, Any]) -> ToolResult:
+        op = str(args.get("op") or "").strip().lower()
+
+        if op == "init":
+            existed = career_dir.exists()
+            career_dir.mkdir(parents=True, exist_ok=True)
+            (career_dir / "tailored").mkdir(exist_ok=True)
+            return ToolResult(
+                ok=True,
+                summary=f"Initialized career workspace at {career_dir}.",
+                data={"career_dir": str(career_dir), "files": []},
+                undo_data={"op": "init", "career_dir": str(career_dir), "existed": existed},
+            )
+
+        if op == "list":
+            if not career_dir.exists():
+                return ToolResult(ok=True, summary="Career workspace is empty (no CV/profile saved yet).", data={"career_dir": str(career_dir), "files": []})
+            files = sorted(p.relative_to(career_dir).as_posix() for p in career_dir.rglob("*") if p.is_file())
+            return ToolResult(ok=True, summary=f"{len(files)} file(s) in career workspace.", data={"career_dir": str(career_dir), "files": files})
+
+        rel_path = str(args.get("rel_path") or "").strip()
+        if not rel_path:
+            return ToolResult(ok=False, summary="Missing required 'rel_path'.", error="missing_rel_path")
+        try:
+            target = resolve_jailed_path(career_dir, rel_path)
+        except PathEscapeError as exc:
+            return ToolResult(ok=False, summary=str(exc), error=str(exc))
+
+        norm_rel = target.relative_to(career_dir).as_posix()
+
+        if op == "read":
+            if not target.is_file():
+                return ToolResult(ok=False, summary=f"Career file not found: '{norm_rel}'.", error="not_found")
+            ext = target.suffix.lower()
+            if ext in {".pdf", ".docx", ".pptx"}:
+                try:
+                    from core.retrieval import extract_pages_smart
+
+                    pages, total_pages = extract_pages_smart(target, filename=target.name)
+                    text = "\n\n".join(f"[{loc}]\n{body}" for loc, body in pages)
+                except Exception as exc:
+                    return ToolResult(ok=False, summary=f"Failed to read '{norm_rel}': {exc}", error=str(exc))
+            else:
+                text = target.read_text(encoding="utf-8", errors="replace")
+            return ToolResult(
+                ok=True,
+                summary=f"Read career file '{norm_rel}' ({len(text)} chars).",
+                data={"rel_path": norm_rel, "abs_path": str(target), "content": text[:16_000], "truncated": len(text) > 16_000},
+            )
+
+        if op in {"write", "patch"}:
+            career_dir.mkdir(parents=True, exist_ok=True)
+            prev_exists = target.is_file()
+            prev_b64 = base64.b64encode(target.read_bytes()).decode("ascii") if prev_exists else ""
+            if op == "write":
+                if "content" not in args or args["content"] is None:
+                    return ToolResult(ok=False, summary="Missing 'content' for write.", error="missing_content")
+                new_text = str(args["content"])
+            else:
+                if not prev_exists:
+                    return ToolResult(ok=False, summary=f"Cannot patch missing file '{norm_rel}'.", error="not_found")
+                old_text = target.read_text(encoding="utf-8", errors="replace")
+                old_seg = str(args.get("target") or "")
+                rep_seg = str(args.get("replacement") or "")
+                if not old_seg or old_seg not in old_text:
+                    return ToolResult(ok=False, summary=f"Target snippet not found in '{norm_rel}'.", error="target_not_found")
+                new_text = old_text.replace(old_seg, rep_seg, 1)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(new_text, encoding="utf-8")
+            return ToolResult(
+                ok=True,
+                summary=f"{'Wrote' if op == 'write' else 'Patched'} career file '{norm_rel}' ({len(new_text)} chars).",
+                data={"rel_path": norm_rel, "abs_path": str(target)},
+                undo_data={"op": op, "abs_path": str(target), "prev_exists": prev_exists, "prev_b64": prev_b64, "rel_path": norm_rel},
+            )
+
+        if op == "compile_cv":
+            if not target.is_file():
+                return ToolResult(ok=False, summary=f"CV source not found: '{norm_rel}'.", error="not_found")
+            out_name = Path(str(args.get("output_name") or f"{target.stem}.pdf")).name
+            if not out_name.lower().endswith(".pdf"):
+                out_name = f"{out_name}.pdf"
+            try:
+                out_pdf = resolve_jailed_path(career_dir, f"tailored/{out_name}")
+            except PathEscapeError as exc:
+                return ToolResult(ok=False, summary=str(exc), error=str(exc))
+
+            prev_exists = out_pdf.is_file()
+            prev_b64 = base64.b64encode(out_pdf.read_bytes()).decode("ascii") if prev_exists else ""
+            if target.suffix.lower() == ".tex":
+                res = compile_latex_to_pdf(target, out_pdf, engine=str(args.get("latex_engine") or "auto"))
+            elif target.suffix.lower() in {".html", ".htm"}:
+                res = compile_html_to_pdf(target, out_pdf, is_file=True)
+            else:
+                return ToolResult(ok=False, summary="compile_cv supports .tex or .html/.htm source files.", error="unsupported_ext")
+
+            if not res.ok:
+                return ToolResult(ok=False, summary=res.error, data={"log": res.log}, error=res.error)
+            rel_pdf = out_pdf.relative_to(career_dir).as_posix()
+            return ToolResult(
+                ok=True,
+                summary=f"Compiled CV '{rel_pdf}' via {res.engine} ({res.size_kb} KB, {res.page_count} page(s)).",
+                data={"rel_path": rel_pdf, "abs_path": str(out_pdf), "size_kb": res.size_kb, "page_count": res.page_count, "engine": res.engine},
+                undo_data={"op": "compile_cv", "abs_path": str(out_pdf), "prev_exists": prev_exists, "prev_b64": prev_b64, "rel_path": rel_pdf},
+            )
+
+        return ToolResult(ok=False, summary=f"Unknown career_workspace_op '{op}'.", error="invalid_op")
+
+    def _undo_career_op(undo: dict[str, Any]) -> str:
+        if undo.get("op") == "init":
+            return "Career workspace init noted."
+        abs_path = Path(undo["abs_path"])
+        rel_path = undo.get("rel_path", abs_path.name)
+        if undo.get("prev_exists"):
+            abs_path.parent.mkdir(parents=True, exist_ok=True)
+            abs_path.write_bytes(base64.b64decode(undo.get("prev_b64", "")))
+            return f"Restored previous '{rel_path}'."
+        if abs_path.exists():
+            abs_path.unlink()
+        return f"Removed '{rel_path}'."
+
     return [
         ToolSpec(
             name="workspace_file_op",
@@ -1017,21 +1187,32 @@ def build_assignment_tools(
         ToolSpec(
             name="report_build_document",
             description=(
-                "Compile a workspace Markdown report (including local plot PNGs) into a deliverable .pdf or .docx "
-                "file under deliverables/ and register it in workspace_artifacts."
+                "Compile a workspace source file (.md, .tex, .html, or slide .json/.md) into a deliverable "
+                ".pdf (via TinyTeX LaTeX or Chromium HTML->PDF), .docx, or .pptx deck under deliverables/."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "assign_id": {"type": "string", "description": "Assignment identifier."},
                     "course_code": {"type": "string", "description": "Course code."},
-                    "source_md_path": {"type": "string", "description": "Relative path to source Markdown file in workspace."},
+                    "source_md_path": {"type": "string", "description": "Relative path to source file (.md, .tex, .html, or .json) in workspace."},
                     "output_format": {
                         "type": "string",
-                        "enum": ["pdf", "docx"],
-                        "description": "Target document format.",
+                        "enum": ["pdf", "docx", "pptx"],
+                        "description": "Target deliverable format.",
                     },
                     "output_name": {"type": "string", "description": "Output filename (placed in deliverables/)."},
+                    "theme": {
+                        "type": "string",
+                        "enum": ["modern_dark", "clean_light", "academic_navy"],
+                        "description": "Optional slide theme for pptx output.",
+                    },
+                    "landscape": {"type": "boolean", "description": "Optional landscape orientation for HTML/MD PDF."},
+                    "latex_engine": {
+                        "type": "string",
+                        "enum": ["auto", "pdflatex", "xelatex"],
+                        "description": "Optional LaTeX compiler for .tex sources.",
+                    },
                     "thread_id": {"type": "string", "description": "Optional thread_id."},
                 },
                 "required": ["assign_id", "course_code", "source_md_path", "output_format", "output_name"],
@@ -1040,6 +1221,36 @@ def build_assignment_tools(
             badge_key="notes",
             handler=_report_build_document,
             undo_handler=_undo_report_build,
+        ),
+        ToolSpec(
+            name="career_workspace_op",
+            description=(
+                "Manage the student's private career/CV workspace (data/career/): read base CV/resume/profile "
+                "(.tex, .md, .pdf, .docx), write or patch tailored LaTeX/HTML CVs or cover letters, and compile "
+                "them to PDF via TinyTeX or Chromium."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "op": {
+                        "type": "string",
+                        "enum": ["init", "list", "read", "write", "patch", "compile_cv"],
+                        "description": "Career workspace operation.",
+                    },
+                    "rel_path": {"type": "string", "description": "Relative path inside data/career/."},
+                    "content": {"type": "string", "description": "Full text (for write)."},
+                    "target": {"type": "string", "description": "Exact snippet to replace (for patch)."},
+                    "replacement": {"type": "string", "description": "Replacement text (for patch)."},
+                    "output_name": {"type": "string", "description": "Optional PDF filename under tailored/ (for compile_cv)."},
+                    "latex_engine": {"type": "string", "enum": ["auto", "pdflatex", "xelatex"], "description": "Optional LaTeX engine."},
+                },
+                "required": ["op"],
+            },
+            risk_tier=RiskTier.READ,
+            tier_resolver=_career_tier,
+            badge_key="notes",
+            handler=_career_workspace_op,
+            undo_handler=_undo_career_op,
         ),
         ToolSpec(
             name="style_calibrate_text",

@@ -1,0 +1,162 @@
+"""Tests for Gemini TTS engine, speech sanitization, active-window paste, and UI card buttons."""
+
+from __future__ import annotations
+
+import tempfile
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+from PySide6.QtWidgets import QPushButton
+
+from core.events import EventBus
+from core.memory import MemoryStore
+from core.policy import PolicyEngine
+from core.tools import RiskTier, ToolRegistry
+from core.tts import GeminiTTSEngine, decode_pcm_audio, sanitize_text_for_speech
+from tools.capture_tools import build_capture_tools
+
+
+def test_sanitize_text_for_speech_and_pcm_decode() -> None:
+    raw = (
+        "## Answer\n"
+        "See [Syllabus](https://moodle.test) and `C:\\Users\\X1\\Desktop\\UniMate\\data\\emails\\mail_1.eml`.\n\n"
+        "Formula: $E = mc^2$ and $\\frac{a}{b}$ costing $50.\n\n"
+        "```python\nprint('secret')\n```\n"
+    )
+    spoken = sanitize_text_for_speech(raw)
+    assert "Syllabus" in spoken and "https://moodle.test" not in spoken
+    assert "mail_1.eml" in spoken and "C:\\Users" not in spoken
+    assert "code snippet in chat" in spoken and "print" not in spoken
+    assert "$50" in spoken
+    assert "a over b" in spoken
+
+    pcm16 = (np.array([0, 16384, -16384, 32767], dtype="<i2")).tobytes()
+    samples, rate = decode_pcm_audio(pcm16, "audio/L16;codec=pcm;rate=24000")
+    assert rate == 24000
+    assert len(samples) == 4
+    assert abs(float(samples[1]) - 0.5) < 0.001
+
+
+def test_gemini_tts_failover_barge_in_and_sapi_fallback() -> None:
+    attempted: list[str] = []
+    played: list[tuple[int, int]] = []
+    sapi_calls: list[str] = []
+
+    class _FakeModels:
+        def __init__(self, fail_all: bool = False) -> None:
+            self.fail_all = fail_all
+
+        def generate_content(self, *, model, contents, config):
+            attempted.append(model)
+            if self.fail_all or "2.5-flash" in model:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+            pcm = (np.ones(2400, dtype="<i2") * 1000).tobytes()
+            part = SimpleNamespace(inline_data=SimpleNamespace(data=pcm, mime_type="audio/L16;codec=pcm;rate=24000"))
+            return SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))])
+
+    # 1. Failover from first model to second + playback
+    done_ev = threading.Event()
+    tts = GeminiTTSEngine(
+        api_key="test-key",
+        client_factory=lambda _k: SimpleNamespace(models=_FakeModels(fail_all=False)),
+        play_fn=lambda samples, rate, _ev: played.append((len(samples), rate)),
+        sapi_fn=lambda txt, _ev: (sapi_calls.append(txt) or True),
+    )
+    assert tts.speak_async("**Hello** $x^2$", on_done=lambda _ok: done_ev.set()) is True
+    assert done_ev.wait(timeout=3.0)
+    assert attempted[0] == "gemini-2.5-flash-preview-tts"
+    assert len(attempted) == 2
+    assert played == [(2400, 24000)]
+    assert sapi_calls == []
+
+    # 2. All Gemini models fail -> automatic Windows SAPI fallback
+    done_ev2 = threading.Event()
+    tts_sapi = GeminiTTSEngine(
+        api_key="test-key",
+        client_factory=lambda _k: SimpleNamespace(models=_FakeModels(fail_all=True)),
+        play_fn=lambda *_a: None,
+        sapi_fn=lambda txt, _ev: (sapi_calls.append(txt) or True),
+    )
+    assert tts_sapi.speak_async("Fallback check", on_done=lambda _ok: done_ev2.set()) is True
+    assert done_ev2.wait(timeout=3.0)
+    assert sapi_calls == ["Fallback check"]
+    tts_sapi.stop()
+    assert tts_sapi.is_speaking is False
+
+
+def test_paste_to_active_window_confirm_gate() -> None:
+    from core.llm import LLMProvider, LLMResponse
+
+    class _Stub(LLMProvider):
+        provider_id = "stub"
+        model_name = "stub"
+        def generate(self, *a, **kw): return LLMResponse(text="ok")
+
+    pasted: list[tuple[str, int]] = []
+    mem = MemoryStore(":memory:")
+    try:
+        reg = ToolRegistry()
+        reg.register_many(
+            build_capture_tools(
+                mem,
+                _Stub(),
+                get_target_hwnd=lambda: 98765,
+                paste_fn=lambda text, hwnd: (pasted.append((text, hwnd)) or (True, "Edge - Application Form")),
+            )
+        )
+        pol = PolicyEngine(mem, reg, EventBus())
+        res = pol.execute_or_queue(
+            "paste_to_active_window",
+            {"text": "I built an agentic AI assistant using LangGraph and PySide6.", "target_hint": "Internship Form"},
+            run_id="rp",
+            step=1,
+        )
+        assert res.status == "pending_approval"
+        assert res.risk_tier == RiskTier.CONFIRM
+        assert res.approval is not None
+        assert "Internship Form" in res.approval["title"]
+        assert pasted == []
+
+        out = pol.approve(res.approval["id"])
+        assert out.status == "executed"
+        assert pasted == [("I built an agentic AI assistant using LangGraph and PySide6.", 98765)]
+    finally:
+        mem.close()
+
+
+def test_ui_chat_card_actions_and_tts_settings() -> None:
+    from ui.companion_window import MascotWindow
+
+    with tempfile.TemporaryDirectory() as td:
+        mem = MemoryStore(Path(td) / "ui_tts.db")
+        try:
+            tts_updates: list[dict[str, str]] = []
+            win = MascotWindow(initial_size=112, runtime=None)
+            win.runtime = SimpleNamespace(
+                memory=mem,
+                config=SimpleNamespace(root_dir=Path(td), data_dir=Path(td)),
+                registry=ToolRegistry(),
+                provider=SimpleNamespace(provider_id="test", model_name="fake"),
+                speech=SimpleNamespace(is_loaded=False),
+                watcher=SimpleNamespace(enabled=True),
+                lecture_mgr=SimpleNamespace(is_recording=False),
+                tts=SimpleNamespace(is_speaking=False),
+                get_moodle_status=lambda: {"configured": False},
+                get_tts_settings=lambda: {"tts_mode": "voice_only", "tts_voice": "Kore", "speaking": False},
+                update_tts_settings=lambda mode=None, voice=None: tts_updates.append({"mode": mode, "voice": voice}),
+            )
+            d = win.drawer
+            d.add_chat_message("assistant", "Draft answer for your form.")
+            btn_texts = {b.text() for b in d.chat_scroll.widget().findChildren(QPushButton)}
+            assert {"🔊", "Copy", "Paste"} <= btn_texts
+
+            d.refresh_hub_settings()
+            d.cmb_tts_mode.setCurrentIndex(d.cmb_tts_mode.findData("always"))
+            d.cmb_tts_voice.setCurrentIndex(d.cmb_tts_voice.findData("Aoede"))
+            assert any(u["mode"] == "always" for u in tts_updates)
+            assert any(u["voice"] == "Aoede" for u in tts_updates)
+            win.close()
+        finally:
+            mem.close()

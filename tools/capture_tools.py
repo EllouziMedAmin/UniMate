@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from core.config import UniMateConfig
+from core.desktop_io import get_foreground_window_info, get_window_title, paste_text_to_window
 from core.llm import LLMMessage, LLMProvider
 from core.memory import MemoryStore
 from core.retrieval import hybrid_search
@@ -112,8 +113,10 @@ def build_capture_tools(
     moodle: Any = None,
     emails_dir: Optional[Path] = None,
     open_outlook_fn: Optional[Callable[[Path, str, str, str], str]] = None,
+    get_target_hwnd: Optional[Callable[[], int]] = None,
+    paste_fn: Optional[Callable[[str, int], tuple[bool, str]]] = None,
 ) -> list[ToolSpec]:
-    """Return ``email_draft`` and ``screen_snip_analyze`` ToolSpecs."""
+    """Return ``email_draft``, ``screen_snip_analyze``, and ``paste_to_active_window`` ToolSpecs."""
     resolved_emails_dir = emails_dir or ((config.data_dir / "emails") if config is not None else Path("data/emails"))
 
     def _resolve_email_tier(args: dict[str, Any]) -> RiskTier:
@@ -320,6 +323,43 @@ def build_capture_tools(
             },
         )
 
+    def _resolve_target_hwnd() -> tuple[int, str]:
+        fg_hwnd, fg_title, is_self = get_foreground_window_info()
+        if fg_hwnd and not is_self:
+            return fg_hwnd, fg_title
+        if get_target_hwnd is not None:
+            saved = int(get_target_hwnd() or 0)
+            if saved:
+                return saved, get_window_title(saved) or "last active window"
+        return 0, ""
+
+    def _paste_preview(args: dict[str, Any]) -> tuple[str, str, str]:
+        txt = str(args.get("text") or "").strip()
+        hint = str(args.get("target_hint") or "").strip()
+        _hwnd, title = _resolve_target_hwnd()
+        target_label = hint or title or "active external app"
+        snippet = txt[:140] + ("..." if len(txt) > 140 else "")
+        return (
+            f"Paste text into {target_label}",
+            snippet,
+            "Paste into App",
+        )
+
+    def _paste_to_active_window(args: dict[str, Any]) -> ToolResult:
+        text = str(args.get("text") or "")
+        if not text.strip():
+            return ToolResult(ok=False, summary="Provide non-empty 'text' to paste.", error="empty_text")
+        hwnd, _title = _resolve_target_hwnd()
+        runner = paste_fn or (lambda t, h: paste_text_to_window(t, target_hwnd=h, restore_clipboard=True))
+        ok, info = runner(text, hwnd)
+        if not ok:
+            return ToolResult(ok=False, summary=info, error="paste_failed")
+        return ToolResult(
+            ok=True,
+            summary=f"Pasted {len(text)} character(s) into {info}.",
+            data={"target_window": info, "char_count": len(text)},
+        )
+
     return [
         ToolSpec(
             name="email_draft",
@@ -362,5 +402,24 @@ def build_capture_tools(
             risk_tier=RiskTier.READ,
             badge_key="snip",
             handler=_screen_snip_analyze,
+        ),
+        ToolSpec(
+            name="paste_to_active_window",
+            description=(
+                "Paste a drafted answer, rewrite, or form response directly into the user's active external "
+                "application/browser input field (CONFIRM-gated so the user approves before pasting)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Exact text to paste into the active app/form field."},
+                    "target_hint": {"type": "string", "description": "Optional label of the target app or form field."},
+                },
+                "required": ["text"],
+            },
+            risk_tier=RiskTier.CONFIRM,
+            badge_key="notes",
+            handler=_paste_to_active_window,
+            preview_builder=_paste_preview,
         ),
     ]

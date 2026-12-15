@@ -17,11 +17,13 @@ from tools import (
     build_moodle_study_tools,
     build_moodle_tools,
     build_proactive_tools,
+    build_web_tools,
     build_workspace_tools,
 )
 
 from .agent import AgentRunResult
 from .config import UniMateConfig, load_config
+from .desktop_io import copy_text_to_clipboard, get_foreground_window_info, paste_text_to_window
 from .events import EventBus, EventType
 from .graph import GraphTurnResult, UniMateSupervisor
 from .graph_hitl import build_fallback_outcome
@@ -39,6 +41,7 @@ from .scheduler import LectureReminderScheduler
 from .speech import ParakeetEngine
 from . import planner
 from .tools import RiskTier, ToolRegistry
+from .tts import GEMINI_TTS_VOICES, TTS_MODES, GeminiTTSEngine
 from .voice_commands import EloquentCpuPipeline, capture_selection_detail, format_voice_prompt
 from .watcher import ProactiveWatcher
 
@@ -82,6 +85,14 @@ class AgentRuntime:
         self.mcp_manager = mcp_manager
         self._sleeping = False
         self.hotkey_status: dict[str, bool] = {}
+        self._last_external_hwnd: int = 0
+        self._last_external_title: str = ""
+        self._last_prompt_was_voice: bool = False
+        self._pending_voice_flag: bool = False
+        self.tts = GeminiTTSEngine(
+            api_key=config.key_for_provider("gemini"),
+            default_voice=str(memory.get_pref("tts_voice", config.tts_voice) or config.tts_voice),
+        )
         # CPU-only voice commands: optional GTCRN denoise before Parakeet (SPEC-04)
         self.voice = EloquentCpuPipeline(speech, root_dir=Path(config.root_dir),
                                          enabled=lambda: get_flag(memory, PREF_GTCRN, True))
@@ -211,6 +222,9 @@ class AgentRuntime:
                 approval_id="",
                 approve_label="",
             )
+            tts_mode = str(self.memory.get_pref("tts_mode", "voice_only") or "voice_only")
+            if tts_mode == "always" or (tts_mode == "voice_only" and self._last_prompt_was_voice):
+                self.speak_text_async(turn.reply)
         else:
             self.bus.publish(EventType.STATE_CHANGED, state="idle", tool="", reason="Cancelled")
 
@@ -343,8 +357,11 @@ class AgentRuntime:
         *,
         thread_id: str = "default",
         assist_mode: Optional[AssistMode] = None,
+        from_voice: bool = False,
     ) -> Future[AgentRunResult]:
         self._cancel_event.clear()
+        self._last_prompt_was_voice = bool(from_voice or getattr(self, "_pending_voice_flag", False))
+        self._pending_voice_flag = False
         return self._pool.submit(
             self._run_prompt_sync,
             text,
@@ -354,6 +371,7 @@ class AgentRuntime:
 
     def cancel_current(self) -> None:
         self._cancel_event.set()
+        self.stop_speaking()
 
     def approve_async(
         self,
@@ -472,12 +490,83 @@ class AgentRuntime:
         except Exception as exc:
             self.bus.publish(EventType.RUN_ERROR, run_id="bookmark", error=str(exc))
 
+    def record_external_window(self) -> int:
+        hwnd, title, is_self = get_foreground_window_info()
+        if hwnd and not is_self:
+            self._last_external_hwnd = hwnd
+            self._last_external_title = title
+        return self._last_external_hwnd
+
+    @property
+    def last_external_hwnd(self) -> int:
+        return self._last_external_hwnd
+
+    def copy_text(self, text: str) -> bool:
+        return copy_text_to_clipboard(text)
+
+    def paste_text_async(self, text: str) -> None:
+        target = self._last_external_hwnd
+
+        def _go() -> None:
+            ok, info = paste_text_to_window(text, target_hwnd=target, restore_clipboard=True)
+            if ok:
+                self.bus.publish(
+                    EventType.BUBBLE_NOTICE,
+                    tag="",
+                    title="Pasted",
+                    body=f"Pasted into {info}.",
+                    auto_hide_ms=2200,
+                    approval_id="",
+                    approve_label="",
+                )
+            else:
+                self.bus.publish(
+                    EventType.BUBBLE_NOTICE,
+                    tag="",
+                    title="Couldn't paste",
+                    body=info,
+                    auto_hide_ms=3200,
+                    approval_id="",
+                    approve_label="",
+                )
+
+        threading.Thread(target=_go, name="unimate-paste", daemon=True).start()
+
+    # -- Gemini TTS controls -------------------------------------------------
+    def get_tts_settings(self) -> dict[str, Any]:
+        mode = str(self.memory.get_pref("tts_mode", "voice_only") or "voice_only")
+        if mode not in TTS_MODES:
+            mode = "voice_only"
+        voice = str(self.memory.get_pref("tts_voice", self.config.tts_voice) or self.config.tts_voice)
+        if voice not in GEMINI_TTS_VOICES:
+            voice = "Kore"
+        return {"tts_mode": mode, "tts_voice": voice, "speaking": self.tts.is_speaking}
+
+    def update_tts_settings(self, *, mode: Optional[str] = None, voice: Optional[str] = None) -> dict[str, Any]:
+        if mode is not None and mode in TTS_MODES:
+            self.memory.set_pref("tts_mode", mode)
+        if voice is not None and voice in GEMINI_TTS_VOICES:
+            self.memory.set_pref("tts_voice", voice)
+            self.tts.default_voice = voice
+        return self.get_tts_settings()
+
+    def speak_text_async(self, text: str) -> bool:
+        voice = str(self.memory.get_pref("tts_voice", self.config.tts_voice) or self.config.tts_voice)
+        return self.tts.speak_async(text, voice=voice)
+
+    def stop_speaking(self) -> None:
+        self.tts.stop()
+
     def toggle_voice_ask(self) -> None:
+        if hasattr(self, "stop_speaking"):
+            self.stop_speaking()
         if self.lecture_mgr.is_voice_active:
             self.lecture_mgr.stop_voice_command()
             return
         if self._sleeping:
             self._sleeping = False
+        if hasattr(self, "record_external_window"):
+            self.record_external_window()
         grab: dict[str, str] = {"text": ""}
         grab_thread: Optional[threading.Thread] = None
         if get_flag(self.memory, PREF_GRAB, True):
@@ -509,6 +598,7 @@ class AgentRuntime:
         def _on_transcript(txt: str) -> None:
             if grab_thread is not None:
                 grab_thread.join(timeout=3.0)
+            self._pending_voice_flag = True
             self.submit_prompt(format_voice_prompt(txt, grab["text"]))
 
         started = self.lecture_mgr.start_voice_command(on_transcript=_on_transcript)
@@ -520,6 +610,61 @@ class AgentRuntime:
                 tag="",
                 title="Recording notes",
                 body="Press Ctrl+Alt+L to stop notes, or type in Chat.",
+                auto_hide_ms=2800,
+                approval_id="",
+                approve_label="",
+            )
+
+    def toggle_dictate(self) -> None:
+        """Pure speech-to-cursor dictation (Ctrl+Alt+D): transcribes with Parakeet and pastes directly."""
+        self.stop_speaking()
+        if self.lecture_mgr.is_voice_active:
+            self.lecture_mgr.stop_voice_command()
+            return
+        if self._sleeping:
+            self._sleeping = False
+
+        fg_hwnd, fg_title, is_self = get_foreground_window_info()
+        target_hwnd = fg_hwnd if (fg_hwnd and not is_self) else self._last_external_hwnd
+        target_label = fg_title if (fg_hwnd and not is_self) else (self._last_external_title or "active window")
+        if fg_hwnd and not is_self:
+            self._last_external_hwnd = fg_hwnd
+            self._last_external_title = fg_title
+
+        def _on_dictated(txt: str) -> None:
+            clean = (txt or "").strip()
+            if not clean:
+                return
+            ok, info = paste_text_to_window(clean, target_hwnd=target_hwnd, restore_clipboard=True)
+            if ok:
+                self.bus.publish(
+                    EventType.BUBBLE_NOTICE,
+                    tag="",
+                    title="Dictated",
+                    body=f"Pasted into {info}: {clean[:90]}",
+                    auto_hide_ms=2400,
+                    approval_id="",
+                    approve_label="",
+                )
+            else:
+                self.bus.publish(
+                    EventType.BUBBLE_NOTICE,
+                    tag="",
+                    title="Couldn't paste dictation",
+                    body=info,
+                    auto_hide_ms=3400,
+                    approval_id="",
+                    approve_label="",
+                )
+
+        note = f"Dictating into {target_label[:48]}..." if target_hwnd else "Click an input box first to paste dictation."
+        started = self.lecture_mgr.start_voice_command(on_transcript=_on_dictated, note=note)
+        if not started and self.lecture_mgr.is_recording:
+            self.bus.publish(
+                EventType.BUBBLE_NOTICE,
+                tag="",
+                title="Recording notes",
+                body="Press Ctrl+Alt+L to stop notes before dictating.",
                 auto_hide_ms=2800,
                 approval_id="",
                 approve_label="",
@@ -641,6 +786,7 @@ class AgentRuntime:
             return
         self._closed = True
         self._cancel_event.set()
+        self.stop_speaking()
         if self.hotkeys is not None:
             self.hotkeys.stop()
         if self.mcp_manager is not None:
@@ -690,7 +836,17 @@ def create_runtime(
     registry.register_many(build_workspace_tools(memory))
     registry.register_many(build_assignment_tools(memory, data_dir=cfg.data_dir, bus=bus, provider=llm))
     registry.register_many(build_lecture_tools(memory, lecture_mgr, flashcards_dir=flashcards_dir))
-    registry.register_many(build_capture_tools(memory, llm, config=cfg, moodle=moodle))
+    registry.register_many(build_web_tools())
+    rt_holder: dict[str, AgentRuntime] = {}
+    registry.register_many(
+        build_capture_tools(
+            memory,
+            llm,
+            config=cfg,
+            moodle=moodle,
+            get_target_hwnd=lambda: rt_holder["rt"].last_external_hwnd if "rt" in rt_holder else 0,
+        )
+    )
 
     mcp_manager = MCPManager()
     mcp_cfg_path = Path(cfg.data_dir) / "mcp_servers.json"
@@ -703,8 +859,6 @@ def create_runtime(
             log.warning("MCPManager initialization skipped: %s", exc)
 
     policy = PolicyEngine(memory, registry, bus, tier_overrides=overrides)
-
-    rt_holder: dict[str, AgentRuntime] = {}
     scheduler = LectureReminderScheduler(
         memory=memory,
         bus=bus,
@@ -717,6 +871,7 @@ def create_runtime(
         "lecture": (cfg.hotkey_lecture, lambda: rt_holder["rt"].toggle_lecture_async() if "rt" in rt_holder else None),
         "bookmark": (cfg.hotkey_bookmark, lambda: rt_holder["rt"].bookmark_lecture_async() if "rt" in rt_holder else None),
         "voice": (cfg.hotkey_voice, lambda: rt_holder["rt"].toggle_voice_ask() if "rt" in rt_holder else None),
+        "dictate": (cfg.hotkey_dictate, lambda: rt_holder["rt"].toggle_dictate() if "rt" in rt_holder else None),
     })
 
     rt = AgentRuntime(

@@ -107,6 +107,8 @@ class UniMateConfig:
     hotkey_lecture: str = "ctrl+alt+l"
     hotkey_bookmark: str = "ctrl+alt+b"
     hotkey_voice: str = "ctrl+alt+u"
+    hotkey_dictate: str = "ctrl+alt+d"
+    tts_voice: str = "Kore"
     moodle_url: str = ""
     moodle_username: str = ""
     moodle_token: str = ""
@@ -205,6 +207,8 @@ def load_config(root_dir: Path | str | None = None, *, db_path: Path | str | Non
         hotkey_lecture=(os.environ.get("UNIMATE_HOTKEY_LECTURE") or "ctrl+alt+l").strip(),
         hotkey_bookmark=(os.environ.get("UNIMATE_HOTKEY_BOOKMARK") or "ctrl+alt+b").strip(),
         hotkey_voice=(os.environ.get("UNIMATE_HOTKEY_VOICE") or "ctrl+alt+u").strip(),
+        hotkey_dictate=(os.environ.get("UNIMATE_HOTKEY_DICTATE") or "ctrl+alt+d").strip(),
+        tts_voice=(os.environ.get("UNIMATE_TTS_VOICE") or "Kore").strip() or "Kore",
         moodle_url=(os.environ.get("MOODLE_URL") or "").strip(),
         moodle_username=(os.environ.get("MOODLE_USERNAME") or "").strip(),
         moodle_token=(os.environ.get("MOODLE_TOKEN") or "").strip(),
