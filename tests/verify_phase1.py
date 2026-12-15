@@ -53,6 +53,15 @@ class _ScriptedStubProvider(LLMProvider):
         self._idx = 0
 
     def generate(self, system_prompt, messages, registry, *, allow_tools=True):
+        sys_low = (system_prompt or "").lower()
+        if "supervisor router" in sys_low:
+            txt = (messages[-1].content if messages else "").lower()
+            route = "assignment" if ("upload" in txt or "draft" in txt or "assignment" in txt) else "course"
+            return LLMResponse(text=f'{{"route": "{route}", "assist_mode_override": "", "override_reason": ""}}')
+        if "academic integrity policy scanner" in sys_low:
+            return LLMResponse(text='{"ai_restricted": false, "snippet": ""}')
+        if "socratic debrief coach" in sys_low:
+            return LLMResponse(text="**Verified Artifact Summary:** Completed.\n\n**Socratic Check:** Why?")
         if self._idx < len(self._responses):
             r = self._responses[self._idx]
             self._idx += 1
@@ -173,26 +182,28 @@ def test_tool_schemas_and_gemini_compat() -> None:
 
     with tempfile.TemporaryDirectory() as td:
         rt = create_runtime(_tmp_cfg(Path(td)), provider=_ScriptedStubProvider([]))
-        reg = rt.registry
-        assert len(reg.names()) == 25, f"Expected 25 tools, got {len(reg.names())}: {reg.names()}"
-        assert len(reg.openai_tools()) == 25
+        try:
+            reg = rt.registry
+            assert len(reg.names()) == 58, f"Expected 58 tools, got {len(reg.names())}: {reg.names()}"
+            assert len(reg.openai_tools()) == 58
 
-        decls = [
-            types.FunctionDeclaration(name=s.name, description=s.description, parameters_json_schema=s.parameters)
-            for s in reg.list_specs()
-        ]
-        assert len(decls) == 25
+            decls = [
+                types.FunctionDeclaration(name=s.name, description=s.description, parameters_json_schema=s.parameters)
+                for s in reg.list_specs()
+            ]
+            assert len(decls) == 58
 
-        sub_spec = reg.get("moodle_submit_draft")
-        assert sub_spec is not None
-        _, err = sub_spec.validate_and_clean({"assign_id": "10"})
-        assert err is not None and "Missing required" in err
+            sub_spec = reg.get("moodle_submit_draft")
+            assert sub_spec is not None
+            _, err = sub_spec.validate_and_clean({"assign_id": "10"})
+            assert err is not None and "Missing required" in err
 
-        cal_spec = reg.get("calendar_list_events")
-        assert cal_spec is not None
-        cleaned, err = cal_spec.validate_and_clean({"days_ahead": "5", "unknown": 99})
-        assert err is None and cleaned == {"days_ahead": 5}
-        rt.shutdown()
+            cal_spec = reg.get("calendar_list_events")
+            assert cal_spec is not None
+            cleaned, err = cal_spec.validate_and_clean({"days_ahead": "5", "unknown": 99})
+            assert err is None and cleaned == {"days_ahead": 5}
+        finally:
+            rt.shutdown()
     print("[PASS] test_tool_schemas_and_gemini_compat")
 
 
@@ -305,85 +316,92 @@ def test_qt_minimal_ui_lifecycle(preview_out: Path | None = None) -> None:
     with tempfile.TemporaryDirectory() as td:
         rt = create_runtime(_tmp_cfg(Path(td)), provider=stub)
         win = MascotWindow(initial_size=112, runtime=rt)
-        for w in (win, win.dock, win.bubble, win.drawer):
-            w.setAttribute(Qt.WA_DontShowOnScreen, True)
+        try:
+            for w in (win, win.dock, win.bubble, win.drawer):
+                w.setAttribute(Qt.WA_DontShowOnScreen, True)
 
-        assert list(win.drawer.tabs.keys()) == ["chat", "settings"]
-
-        if preview_out is not None:
-            win.drawer.show()
-            win.drawer.select_tab("chat")
-            app.processEvents()
-            pm_empty = QPixmap(win.drawer.size())
-            pm_empty.fill(Qt.transparent)
-            win.drawer.render(pm_empty)
-
+            assert list(win.drawer.tabs.keys()) == ["chat", "dashboard", "assignments", "settings"]
+            win.drawer.select_tab("dashboard")  # renders the Dashboard from the real (empty) runtime
+            assert win.drawer.stack.currentWidget() is win.drawer.dashboard_page
+            win.drawer.select_tab("assignments")
+            assert win.drawer.stack.currentWidget() is win.drawer.assignments_page
             win.drawer.select_tab("settings")
+            assert win.drawer.stack.currentIndex() == 3
+
+            if preview_out is not None:
+                win.drawer.show()
+                win.drawer.select_tab("chat")
+                app.processEvents()
+                pm_empty = QPixmap(win.drawer.size())
+                pm_empty.fill(Qt.transparent)
+                win.drawer.render(pm_empty)
+
+                win.drawer.select_tab("settings")
+                app.processEvents()
+                pm_set = QPixmap(win.drawer.size())
+                pm_set.fill(Qt.transparent)
+                win.drawer.render(pm_set)
+
+                win.dock.show()
+                app.processEvents()
+                pm_dock = QPixmap(win.dock.size())
+                pm_dock.fill(Qt.transparent)
+                win.dock.render(pm_dock)
+
+            res = rt.submit_prompt("Save note and upload draft").result(timeout=10)
+            assert res.status == "awaiting_approval"
+
+            deadline = time.perf_counter() + 3.0
+            while time.perf_counter() < deadline:
+                app.processEvents()
+                if win.drawer._current_approval_id and win.canvas.state == MascotState.NEEDS_APPROVAL:
+                    break
+                time.sleep(0.01)
+
+            assert win.drawer._current_approval_id != ""
+            assert win.canvas.state == MascotState.NEEDS_APPROVAL
+            assert len(win.drawer._undo_buttons) == 1
+
+            if preview_out is not None:
+                win.drawer.select_tab("chat")
+                app.processEvents()
+                pm_active = QPixmap(win.drawer.size())
+                pm_active.fill(Qt.transparent)
+                win.drawer.render(pm_active)
+
+                w_d, h_d = win.drawer.width(), win.drawer.height()
+                sheet = QPixmap(w_d * 3 + 32, h_d + 24)
+                sheet.fill(QColor("#1e2028"))
+                p = QPainter(sheet)
+                p.drawPixmap(8, 12, pm_empty)
+                p.drawPixmap(16 + w_d, 12, pm_active)
+                p.drawPixmap(24 + w_d * 2, 12, pm_set)
+                p.drawPixmap(120, h_d - 96, pm_dock)
+                p.end()
+                preview_out.parent.mkdir(parents=True, exist_ok=True)
+                sheet.save(str(preview_out))
+
+            # Inline Undo works
+            first_audit = next(iter(win.drawer._undo_buttons.keys()))
+            assert rt.undo_async(first_audit).result(timeout=5)[0] is True
+            for _ in range(25):
+                app.processEvents()
+                if not win.drawer._undo_buttons[first_audit].isEnabled():
+                    break
+                time.sleep(0.01)
+            assert win.drawer._undo_buttons[first_audit].text() == "Undone"
+
+            # Reject clears inline approval bar
+            assert rt.reject_async(win.drawer._current_approval_id).result(timeout=5)[0] is True
+            for _ in range(25):
+                app.processEvents()
+                if not win.drawer._current_approval_id:
+                    break
+                time.sleep(0.01)
+            assert win.drawer._current_approval_id == ""
+        finally:
+            win.quit_app()
             app.processEvents()
-            pm_set = QPixmap(win.drawer.size())
-            pm_set.fill(Qt.transparent)
-            win.drawer.render(pm_set)
-
-            win.dock.show()
-            app.processEvents()
-            pm_dock = QPixmap(win.dock.size())
-            pm_dock.fill(Qt.transparent)
-            win.dock.render(pm_dock)
-
-        res = rt.submit_prompt("Save note and upload draft").result(timeout=10)
-        assert res.status == "awaiting_approval"
-
-        deadline = time.perf_counter() + 3.0
-        while time.perf_counter() < deadline:
-            app.processEvents()
-            if win.drawer._current_approval_id and win.canvas.state == MascotState.NEEDS_APPROVAL:
-                break
-            time.sleep(0.01)
-
-        assert win.drawer._current_approval_id != ""
-        assert win.canvas.state == MascotState.NEEDS_APPROVAL
-        assert len(win.drawer._undo_buttons) == 1
-
-        if preview_out is not None:
-            win.drawer.select_tab("chat")
-            app.processEvents()
-            pm_active = QPixmap(win.drawer.size())
-            pm_active.fill(Qt.transparent)
-            win.drawer.render(pm_active)
-
-            w_d, h_d = win.drawer.width(), win.drawer.height()
-            sheet = QPixmap(w_d * 3 + 32, h_d + 24)
-            sheet.fill(QColor("#1e2028"))
-            p = QPainter(sheet)
-            p.drawPixmap(8, 12, pm_empty)
-            p.drawPixmap(16 + w_d, 12, pm_active)
-            p.drawPixmap(24 + w_d * 2, 12, pm_set)
-            p.drawPixmap(120, h_d - 96, pm_dock)
-            p.end()
-            preview_out.parent.mkdir(parents=True, exist_ok=True)
-            sheet.save(str(preview_out))
-
-        # Inline Undo works
-        first_audit = next(iter(win.drawer._undo_buttons.keys()))
-        assert rt.undo_async(first_audit).result(timeout=5)[0] is True
-        for _ in range(25):
-            app.processEvents()
-            if not win.drawer._undo_buttons[first_audit].isEnabled():
-                break
-            time.sleep(0.01)
-        assert win.drawer._undo_buttons[first_audit].text() == "Undone"
-
-        # Reject clears inline approval bar
-        assert rt.reject_async(win.drawer._current_approval_id).result(timeout=5)[0] is True
-        for _ in range(25):
-            app.processEvents()
-            if not win.drawer._current_approval_id:
-                break
-            time.sleep(0.01)
-        assert win.drawer._current_approval_id == ""
-
-        win.quit_app()
-        app.processEvents()
     print("[PASS] test_qt_minimal_ui_lifecycle")
 
 

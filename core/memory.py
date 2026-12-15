@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
+import struct
 import threading
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
+
+log = logging.getLogger(__name__)
+
+VECTOR_DIM = 768
+
+
+def _serialize_f32(vec: list[float]) -> bytes:
+    return struct.pack(f"{len(vec)}f", *(float(x) for x in vec))
 
 
 def _now_iso() -> str:
@@ -141,20 +151,24 @@ CREATE TABLE IF NOT EXISTS emails (
 );
 
 CREATE TABLE IF NOT EXISTS submissions (
-    id               TEXT PRIMARY KEY,
-    course_code      TEXT NOT NULL,
-    assignment_title TEXT NOT NULL,
-    filename         TEXT NOT NULL,
-    file_size_kb     INTEGER NOT NULL DEFAULT 0,
-    rubric_json      TEXT NOT NULL DEFAULT '[]',
-    status           TEXT NOT NULL DEFAULT 'draft_ready',
-    submitted_at     TEXT NOT NULL DEFAULT '',
-    created_at       TEXT NOT NULL
+    id                TEXT PRIMARY KEY,
+    thread_id         TEXT NOT NULL DEFAULT '',
+    course_code       TEXT NOT NULL,
+    assignment_title  TEXT NOT NULL,
+    filename          TEXT NOT NULL,
+    file_size_kb      INTEGER NOT NULL DEFAULT 0,
+    rubric_json       TEXT NOT NULL DEFAULT '[]',
+    policy_warning    TEXT NOT NULL DEFAULT '',
+    style_report_json TEXT NOT NULL DEFAULT '{}',
+    status            TEXT NOT NULL DEFAULT 'draft_ready',
+    submitted_at      TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS approvals (
     id                 TEXT PRIMARY KEY,
     run_id             TEXT NOT NULL,
+    thread_id          TEXT NOT NULL DEFAULT '',
     tool_name          TEXT NOT NULL,
     badge_key          TEXT NOT NULL DEFAULT 'search',
     risk_tier          TEXT NOT NULL DEFAULT 'confirm',
@@ -186,10 +200,31 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE TABLE IF NOT EXISTS messages (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id      TEXT NOT NULL DEFAULT '',
+    thread_id   TEXT NOT NULL DEFAULT 'default',
     role        TEXT NOT NULL,
     content     TEXT NOT NULL,
     meta_json   TEXT NOT NULL DEFAULT '{}',
     created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id          TEXT PRIMARY KEY,
+    title       TEXT NOT NULL DEFAULT 'New conversation',
+    theme       TEXT NOT NULL DEFAULT 'General',
+    pinned      INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_memories (
+    id          TEXT PRIMARY KEY,
+    category    TEXT NOT NULL DEFAULT 'facts',
+    mem_key     TEXT NOT NULL,
+    mem_value   TEXT NOT NULL,
+    source      TEXT NOT NULL DEFAULT 'agent',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    UNIQUE(category, mem_key)
 );
 
 CREATE TABLE IF NOT EXISTS preferences (
@@ -209,13 +244,26 @@ CREATE TABLE IF NOT EXISTS flashcards (
     csv_path    TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS workspace_artifacts (
+    id          TEXT PRIMARY KEY,
+    thread_id   TEXT NOT NULL DEFAULT '',
+    assign_id   TEXT NOT NULL,
+    course_code TEXT NOT NULL,
+    rel_path    TEXT NOT NULL,
+    abs_path    TEXT NOT NULL,
+    sha256      TEXT NOT NULL DEFAULT '',
+    produced_by TEXT NOT NULL DEFAULT 'agent',
+    status      TEXT NOT NULL DEFAULT 'draft',
+    updated_at  TEXT NOT NULL
+);
 """
 
 
 class MemoryStore:
     """Thread-safe SQLite repository powering UniMate's local memory & audit trail."""
 
-    def __init__(self, db_path: Path | str):
+    def __init__(self, db_path: Path | str, *, enable_vec: bool = True):
         self.db_path = Path(db_path)
         self._is_memory = str(db_path) == ":memory:"
         if not self._is_memory:
@@ -223,13 +271,56 @@ class MemoryStore:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self.vec_enabled: bool = False
+        self.vec_error: str = ""
         with self._lock:
             if not self._is_memory:
                 self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(SCHEMA_SQL)
             self._migrate_schema()
+            if enable_vec:
+                self._init_vec_extension()
             self._conn.commit()
+
+    def _init_vec_extension(self) -> None:
+        """Load sqlite-vec extension and initialize chunks_vec virtual table when available."""
+        try:
+            import sqlite_vec  # type: ignore[import-untyped]
+
+            self._conn.enable_load_extension(True)
+            try:
+                sqlite_vec.load(self._conn)
+            finally:
+                self._conn.enable_load_extension(False)
+            self._conn.execute(
+                f"""
+                CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(
+                    chunk_id INTEGER PRIMARY KEY,
+                    embedding float[{VECTOR_DIM}] distance_metric=cosine
+                )
+                """
+            )
+            self.vec_enabled = True
+            self.vec_error = ""
+        except Exception as exc:
+            self.vec_enabled = False
+            self.vec_error = str(exc)
+            log.warning("sqlite-vec unavailable; falling back to FTS5-only search: %s", exc)
+
+    def _delete_chunk_vecs_for_source(self, source_type: str, source_id: str) -> None:
+        """Remove chunks_vec rows matching a (source_type, source_id) before deleting chunks."""
+        if not self.vec_enabled:
+            return
+        rows = self._conn.execute(
+            "SELECT id FROM chunks WHERE source_type = ? AND source_id = ?",
+            (source_type, source_id),
+        ).fetchall()
+        ids = [int(r["id"]) for r in rows]
+        if not ids:
+            return
+        ph = ",".join("?" for _ in ids)
+        self._conn.execute(f"DELETE FROM chunks_vec WHERE chunk_id IN ({ph})", tuple(ids))
 
     def _migrate_schema(self) -> None:
         table_migrations: dict[str, tuple[tuple[str, str], ...]] = {
@@ -265,12 +356,27 @@ class MemoryStore:
                 ("is_cached", "INTEGER NOT NULL DEFAULT 0"),
                 ("indexed", "INTEGER NOT NULL DEFAULT 0"),
             ),
+            "submissions": (
+                ("thread_id", "TEXT NOT NULL DEFAULT ''"),
+                ("policy_warning", "TEXT NOT NULL DEFAULT ''"),
+                ("style_report_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ),
+            "approvals": (
+                ("thread_id", "TEXT NOT NULL DEFAULT ''"),
+            ),
+            "messages": (
+                ("thread_id", "TEXT NOT NULL DEFAULT 'default'"),
+            ),
         }
         for table, specs in table_migrations.items():
             cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
             for col, ddl in specs:
                 if col not in cols:
                     self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+        self._conn.execute(
+            "INSERT OR IGNORE INTO preferences(key, value_json, updated_at) VALUES (?, ?, ?)",
+            ("assist_mode", json.dumps("do_then_teach"), _now_iso()),
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -511,10 +617,11 @@ class MemoryStore:
         title: str,
         pages: list[tuple[str, str]],
     ) -> int:
-        """Atomically replace indexed FTS5 chunks for a material/document."""
+        """Atomically replace indexed FTS5 (+ vec0 cleanup) chunks for a material/document."""
         ts = _now_iso()
         cc = course_code.strip().upper()
         with self._lock:
+            self._delete_chunk_vecs_for_source(source_type, source_id)
             self._conn.execute("DELETE FROM chunks WHERE source_type = ? AND source_id = ?", (source_type, source_id))
             count = 0
             for locator, content in pages:
@@ -528,6 +635,83 @@ class MemoryStore:
                 count += 1
             self._conn.commit()
             return count
+
+    def get_chunks_for_source(self, source_type: str, source_id: str) -> list[dict[str, Any]]:
+        return self._rows(
+            "SELECT id, source_type, source_id, course_code, title, locator, content FROM chunks WHERE source_type = ? AND source_id = ? ORDER BY id ASC",
+            (source_type, source_id),
+        )
+
+    def upsert_chunk_embeddings(self, items: list[tuple[int, list[float]]]) -> int:
+        """Insert or replace float[768] embeddings into chunks_vec. No-op if vec0 is disabled."""
+        if not self.vec_enabled or not items:
+            return 0
+        written = 0
+        with self._lock:
+            for chunk_id, vec in items:
+                if len(vec) != VECTOR_DIM:
+                    log.warning("Skipping embedding for chunk %s: expected dim %d, got %d", chunk_id, VECTOR_DIM, len(vec))
+                    continue
+                cid = int(chunk_id)
+                blob = _serialize_f32(vec)
+                self._conn.execute("DELETE FROM chunks_vec WHERE chunk_id = ?", (cid,))
+                self._conn.execute(
+                    "INSERT INTO chunks_vec(chunk_id, embedding) VALUES (?, ?)",
+                    (cid, blob),
+                )
+                written += 1
+            self._conn.commit()
+        return written
+
+    def search_chunks_vec(
+        self,
+        query_embedding: list[float],
+        *,
+        course_code: str = "",
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Cosine KNN search against chunks_vec joined with chunks metadata."""
+        if not self.vec_enabled or len(query_embedding) != VECTOR_DIM:
+            return []
+        lim = max(1, min(50, int(limit)))
+        k = min(200, lim * 5) if course_code.strip() else lim
+        blob = _serialize_f32(query_embedding)
+        try:
+            if course_code.strip():
+                return self._rows(
+                    """
+                    SELECT c.id, c.source_type, c.source_id, c.course_code, c.title, c.locator, c.content,
+                           v.distance AS distance
+                    FROM (
+                        SELECT chunk_id, distance
+                        FROM chunks_vec
+                        WHERE embedding MATCH ? AND k = ?
+                    ) v
+                    JOIN chunks c ON c.id = v.chunk_id
+                    WHERE UPPER(c.course_code) = UPPER(?)
+                    ORDER BY v.distance ASC
+                    LIMIT ?
+                    """,
+                    (blob, k, course_code.strip(), lim),
+                )
+            return self._rows(
+                """
+                SELECT c.id, c.source_type, c.source_id, c.course_code, c.title, c.locator, c.content,
+                       v.distance AS distance
+                FROM (
+                    SELECT chunk_id, distance
+                    FROM chunks_vec
+                    WHERE embedding MATCH ? AND k = ?
+                ) v
+                JOIN chunks c ON c.id = v.chunk_id
+                ORDER BY v.distance ASC
+                LIMIT ?
+                """,
+                (blob, k, lim),
+            )
+        except Exception as exc:
+            log.warning("chunks_vec search failed; falling back to FTS5: %s", exc)
+            return []
 
     def upsert_moodle_calendar_event(
         self,
@@ -663,6 +847,42 @@ class MemoryStore:
             self._conn.commit()
             return cur.rowcount > 0
 
+    # Added for the proactive features (timetable / planner / watcher).
+    def calendar_events_between(self, start: str, end: str) -> list[dict[str, Any]]:
+        """Events whose start_at is in [start, end] ("YYYY-MM-DD HH:MM" strings), any source."""
+        return self._rows(
+            "SELECT * FROM calendar_events WHERE start_at >= ? AND start_at <= ? ORDER BY start_at ASC",
+            (start, end),
+        )
+
+    def put_calendar_event(
+        self,
+        *,
+        event_id: str,
+        title: str,
+        start_at: str,
+        end_at: str,
+        source: str,
+        course_code: str = "",
+        location: str = "",
+        notes: str = "",
+    ) -> None:
+        """Insert or replace an event with a caller-chosen id and source."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO calendar_events(id, title, course_code, start_at, end_at, location, notes, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (event_id, title.strip(), course_code.strip().upper(), start_at, end_at, location.strip(), notes.strip(), source, _now_iso()),
+            )
+            self._conn.commit()
+
+    def delete_calendar_events_by_source(self, source: str, *, from_start: str = "") -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM calendar_events WHERE source = ? AND start_at >= ?", (source, from_start)
+            )
+            self._conn.commit()
+            return cur.rowcount
+
     # -- Notes & FTS5 Chunk Search -------------------------------------------
     def save_note(self, *, course_code: str, title: str, content_md: str, tags: str = "") -> dict[str, Any]:
         nid = _new_id("note")
@@ -684,6 +904,7 @@ class MemoryStore:
 
     def delete_note(self, note_id: str) -> bool:
         with self._lock:
+            self._delete_chunk_vecs_for_source("note", note_id)
             self._conn.execute("DELETE FROM chunks WHERE source_type = 'note' AND source_id = ?", (note_id,))
             cur = self._conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
             self._conn.commit()
@@ -747,6 +968,15 @@ class MemoryStore:
             return self._rows("SELECT * FROM emails WHERE status = ? ORDER BY created_at DESC", (status.strip(),))
         return self._rows("SELECT * FROM emails ORDER BY created_at DESC")
 
+    def get_email(self, email_id: str) -> Optional[dict[str, Any]]:
+        return self._one("SELECT * FROM emails WHERE id = ?", (email_id,))
+
+    def delete_email(self, email_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM emails WHERE id = ?", (email_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
     def record_email(self, *, recipient: str, subject: str, body: str, status: str = "sent") -> dict[str, Any]:
         mid = _new_id("mail")
         ts = _now_iso()
@@ -761,24 +991,37 @@ class MemoryStore:
             assert row is not None
             return row
 
+    def _hydrate_submission(self, row: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        if row is None:
+            return None
+        row["rubric"] = json.loads(row.get("rubric_json") or "[]")
+        row["style_report"] = json.loads(row.get("style_report_json") or "{}")
+        return row
+
     def get_submission(self, course_code: str = "", filename: str = "") -> Optional[dict[str, Any]]:
         if filename.strip():
             row = self._one("SELECT * FROM submissions WHERE LOWER(filename) LIKE ?", (f"%{filename.strip().lower()}%",))
             if row:
-                row["rubric"] = json.loads(row["rubric_json"] or "[]")
-                return row
+                return self._hydrate_submission(row)
         if course_code.strip():
             row = self._one("SELECT * FROM submissions WHERE UPPER(course_code) = UPPER(?) ORDER BY created_at DESC LIMIT 1", (course_code.strip(),))
             if row:
-                row["rubric"] = json.loads(row["rubric_json"] or "[]")
-                return row
+                return self._hydrate_submission(row)
         row = self._one("SELECT * FROM submissions ORDER BY created_at DESC LIMIT 1")
-        if row:
-            row["rubric"] = json.loads(row["rubric_json"] or "[]")
-        return row
+        return self._hydrate_submission(row)
 
-    def record_submission_upload(self, *, course_code: str, assignment_title: str, filename: str) -> dict[str, Any]:
+    def record_submission_upload(
+        self,
+        *,
+        course_code: str,
+        assignment_title: str,
+        filename: str,
+        thread_id: str = "",
+        policy_warning: str = "",
+    ) -> dict[str, Any]:
         ts = _now_iso()
+        tid = (thread_id or "").strip()
+        warn = (policy_warning or "").strip()
         with self._lock:
             existing = self._one(
                 "SELECT * FROM submissions WHERE LOWER(filename) = LOWER(?) AND UPPER(course_code) = UPPER(?)",
@@ -787,17 +1030,101 @@ class MemoryStore:
             if existing:
                 sid = existing["id"]
                 self._conn.execute(
-                    "UPDATE submissions SET status = 'submitted_draft', submitted_at = ?, assignment_title = ? WHERE id = ?",
-                    (ts, assignment_title.strip() or existing["assignment_title"], sid),
+                    """
+                    UPDATE submissions
+                    SET status = 'submitted_draft',
+                        submitted_at = ?,
+                        assignment_title = ?,
+                        thread_id = CASE WHEN ? != '' THEN ? ELSE thread_id END,
+                        policy_warning = CASE WHEN ? != '' THEN ? ELSE policy_warning END
+                    WHERE id = ?
+                    """,
+                    (ts, assignment_title.strip() or existing["assignment_title"], tid, tid, warn, warn, sid),
                 )
             else:
                 sid = _new_id("sub")
                 self._conn.execute(
-                    "INSERT INTO submissions(id, course_code, assignment_title, filename, file_size_kb, rubric_json, status, submitted_at, created_at) VALUES (?, ?, ?, ?, 1024, '[]', 'submitted_draft', ?, ?)",
-                    (sid, course_code.strip().upper(), assignment_title.strip(), filename.strip(), ts, ts),
+                    """
+                    INSERT INTO submissions(id, thread_id, course_code, assignment_title, filename, file_size_kb, rubric_json, policy_warning, style_report_json, status, submitted_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, 1024, '[]', ?, '{}', 'submitted_draft', ?, ?)
+                    """,
+                    (sid, tid, course_code.strip().upper(), assignment_title.strip(), filename.strip(), warn, ts, ts),
                 )
             self._conn.commit()
-            row = self._one("SELECT * FROM submissions WHERE id = ?", (sid,))
+            row = self._hydrate_submission(self._one("SELECT * FROM submissions WHERE id = ?", (sid,)))
+            assert row is not None
+            return row
+
+    def upsert_submission_policy_warning(
+        self,
+        *,
+        policy_warning: str,
+        thread_id: str = "",
+        course_code: str = "",
+        assignment_title: str = "",
+        filename: str = "",
+    ) -> dict[str, Any]:
+        """Persist an Option C policy advisory onto `submissions` before upload."""
+        ts = _now_iso()
+        warn = (policy_warning or "").strip()
+        tid = (thread_id or "").strip()
+        cc = (course_code or "").strip().upper()
+        title = (assignment_title or "").strip()
+        fn = (filename or "").strip()
+
+        with self._lock:
+            existing: Optional[dict[str, Any]] = None
+            if fn and cc:
+                existing = self._one(
+                    "SELECT * FROM submissions WHERE LOWER(filename) = LOWER(?) AND UPPER(course_code) = UPPER(?)",
+                    (fn, cc),
+                )
+            if existing is None and tid and title:
+                existing = self._one(
+                    "SELECT * FROM submissions WHERE thread_id = ? AND LOWER(assignment_title) = LOWER(?) ORDER BY created_at DESC LIMIT 1",
+                    (tid, title),
+                )
+            if existing is None and tid:
+                existing = self._one(
+                    "SELECT * FROM submissions WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (tid,),
+                )
+            if existing is None and cc and title:
+                existing = self._one(
+                    "SELECT * FROM submissions WHERE UPPER(course_code) = UPPER(?) AND LOWER(assignment_title) = LOWER(?) ORDER BY created_at DESC LIMIT 1",
+                    (cc, title),
+                )
+            if existing is None and cc:
+                existing = self._one(
+                    "SELECT * FROM submissions WHERE UPPER(course_code) = UPPER(?) ORDER BY created_at DESC LIMIT 1",
+                    (cc,),
+                )
+
+            if existing is not None:
+                sid = existing["id"]
+                self._conn.execute(
+                    """
+                    UPDATE submissions
+                    SET policy_warning = CASE WHEN ? != '' THEN ? ELSE policy_warning END,
+                        thread_id = CASE WHEN ? != '' THEN ? ELSE thread_id END,
+                        course_code = CASE WHEN ? != '' AND course_code IN ('', 'GEN') THEN ? ELSE course_code END,
+                        assignment_title = CASE WHEN ? != '' AND assignment_title IN ('', 'Assignment Draft') THEN ? ELSE assignment_title END,
+                        filename = CASE WHEN ? != '' AND filename = '' THEN ? ELSE filename END
+                    WHERE id = ?
+                    """,
+                    (warn, warn, tid, tid, cc, cc, title, title, fn, fn, sid),
+                )
+            else:
+                sid = _new_id("sub")
+                self._conn.execute(
+                    """
+                    INSERT INTO submissions(id, thread_id, course_code, assignment_title, filename, file_size_kb, rubric_json, policy_warning, style_report_json, status, submitted_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, 0, '[]', ?, '{}', 'draft_ready', '', ?)
+                    """,
+                    (sid, tid, cc or "GEN", title or "Assignment Draft", fn, warn, ts),
+                )
+            self._conn.commit()
+            row = self._hydrate_submission(self._one("SELECT * FROM submissions WHERE id = ?", (sid,)))
             assert row is not None
             return row
 
@@ -813,16 +1140,17 @@ class MemoryStore:
         summary: str,
         args: dict[str, Any],
         approve_label: str = "Approve",
+        thread_id: str = "",
     ) -> dict[str, Any]:
         aid = _new_id("apr")
         ts = _now_iso()
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO approvals(id, run_id, tool_name, badge_key, risk_tier, title, summary, args_json, approve_label, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                INSERT INTO approvals(id, run_id, thread_id, tool_name, badge_key, risk_tier, title, summary, args_json, approve_label, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
                 """,
-                (aid, run_id, tool_name, badge_key, risk_tier, title, summary, json.dumps(args, ensure_ascii=False), approve_label, ts),
+                (aid, run_id, (thread_id or "").strip(), tool_name, badge_key, risk_tier, title, summary, json.dumps(args, ensure_ascii=False), approve_label, ts),
             )
             self._conn.commit()
         return self.get_approval(aid)  # type: ignore[return-value]
@@ -851,6 +1179,16 @@ class MemoryStore:
             self._conn.execute(
                 "UPDATE approvals SET status = ?, resolution_summary = ?, resolved_at = ? WHERE id = ?",
                 (status, resolution_summary, ts, approval_id),
+            )
+            self._conn.commit()
+        return self.get_approval(approval_id)
+
+    def update_approval_args(self, approval_id: str, args: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Persist edited approval arguments prior to execution."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE approvals SET args_json = ? WHERE id = ?",
+                (json.dumps(args, ensure_ascii=False), approval_id),
             )
             self._conn.commit()
         return self.get_approval(approval_id)
@@ -915,28 +1253,326 @@ class MemoryStore:
             self._conn.execute("UPDATE audit_log SET undone = 1 WHERE id = ?", (audit_id,))
             self._conn.commit()
 
-    # -- Chat History & Preferences ------------------------------------------
-    def add_message(self, *, role: str, content: str, run_id: str = "", meta: Optional[dict[str, Any]] = None) -> int:
+    # -- Chat History, Conversations & Long-Term Memory ----------------------
+    _MEMORY_CATEGORIES = frozenset({
+        "profile", "education", "skills", "projects", "experience", "goals", "preferences", "facts", "lesson",
+    })
+
+    def ensure_conversation(
+        self,
+        thread_id: str = "default",
+        *,
+        title: str = "General",
+        theme: str = "General",
+    ) -> dict[str, Any]:
+        tid = (thread_id or "default").strip() or "default"
+        clean_title = (title or "General").strip()[:80] or "General"
+        clean_theme = (theme or "General").strip()[:40] or "General"
         ts = _now_iso()
         with self._lock:
-            cur = self._conn.execute(
-                "INSERT INTO messages(run_id, role, content, meta_json, created_at) VALUES (?, ?, ?, ?, ?)",
-                (run_id, role, content, json.dumps(meta or {}, ensure_ascii=False), ts),
+            row = self._one("SELECT * FROM conversations WHERE id = ?", (tid,))
+            if row is None:
+                self._conn.execute(
+                    "INSERT INTO conversations(id, title, theme, pinned, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)",
+                    (tid, clean_title, clean_theme, ts, ts),
+                )
+                self._conn.commit()
+                row = self._one("SELECT * FROM conversations WHERE id = ?", (tid,))
+        return row or {"id": tid, "title": clean_title, "theme": clean_theme, "pinned": 0, "created_at": ts, "updated_at": ts}
+
+    def create_conversation(
+        self,
+        *,
+        title: str = "New conversation",
+        theme: str = "General",
+        thread_id: str = "",
+    ) -> dict[str, Any]:
+        tid = (thread_id or _new_id("chat")).strip()
+        clean_title = (title or "New conversation").strip()[:80] or "New conversation"
+        clean_theme = (theme or "General").strip()[:40] or "General"
+        ts = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO conversations(id, title, theme, pinned, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)",
+                (tid, clean_title, clean_theme, ts, ts),
             )
+            self._conn.commit()
+            row = self._one("SELECT * FROM conversations WHERE id = ?", (tid,))
+        return row or {"id": tid, "title": clean_title, "theme": clean_theme, "pinned": 0, "created_at": ts, "updated_at": ts}
+
+    def get_conversation(self, thread_id: str) -> Optional[dict[str, Any]]:
+        tid = (thread_id or "").strip()
+        if not tid:
+            return None
+        return self._one("SELECT * FROM conversations WHERE id = ?", (tid,))
+
+    def list_conversations(self, limit: int = 50) -> list[dict[str, Any]]:
+        lim = max(1, min(200, int(limit)))
+        with self._lock:
+            # Ensure a 'default' row exists if messages exist or no conversations exist yet.
+            cnt = self._conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
+            if cnt == 0:
+                has_msgs = self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+                if has_msgs > 0 or cnt == 0:
+                    ts = _now_iso()
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO conversations(id, title, theme, pinned, created_at, updated_at) VALUES ('default', 'General', 'General', 0, ?, ?)",
+                        (ts, ts),
+                    )
+                    self._conn.commit()
+        return self._rows(
+            """
+            SELECT c.*, COUNT(m.id) AS message_count
+            FROM conversations c
+            LEFT JOIN messages m ON m.thread_id = c.id
+            GROUP BY c.id
+            ORDER BY c.pinned DESC, c.updated_at DESC, c.created_at DESC
+            LIMIT ?
+            """,
+            (lim,),
+        )
+
+    def rename_conversation(
+        self,
+        thread_id: str,
+        *,
+        title: Optional[str] = None,
+        theme: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        tid = (thread_id or "").strip()
+        if not tid:
+            return None
+        with self._lock:
+            row = self._one("SELECT * FROM conversations WHERE id = ?", (tid,))
+            if row is None:
+                return None
+            new_title = row["title"] if title is None else ((title or "").strip()[:80] or row["title"])
+            new_theme = row["theme"] if theme is None else ((theme or "").strip()[:40] or row["theme"])
+            self._conn.execute(
+                "UPDATE conversations SET title = ?, theme = ?, updated_at = ? WHERE id = ?",
+                (new_title, new_theme, _now_iso(), tid),
+            )
+            self._conn.commit()
+            return self._one("SELECT * FROM conversations WHERE id = ?", (tid,))
+
+    def delete_conversation(self, thread_id: str) -> bool:
+        tid = (thread_id or "").strip()
+        if not tid:
+            return False
+        with self._lock:
+            self._conn.execute("DELETE FROM messages WHERE thread_id = ?", (tid,))
+            cur = self._conn.execute("DELETE FROM conversations WHERE id = ?", (tid,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def add_message(
+        self,
+        *,
+        role: str,
+        content: str,
+        run_id: str = "",
+        meta: Optional[dict[str, Any]] = None,
+        thread_id: str = "",
+    ) -> int:
+        ts = _now_iso()
+        meta_dict = dict(meta or {})
+        tid = (thread_id or str(meta_dict.get("thread_id") or "") or "default").strip() or "default"
+        meta_dict.setdefault("thread_id", tid)
+        with self._lock:
+            conv = self._one("SELECT * FROM conversations WHERE id = ?", (tid,))
+            if conv is None:
+                default_title = "General" if tid == "default" else "New conversation"
+                self._conn.execute(
+                    "INSERT INTO conversations(id, title, theme, pinned, created_at, updated_at) VALUES (?, ?, 'General', 0, ?, ?)",
+                    (tid, default_title, ts, ts),
+                )
+                conv_title = default_title
+            else:
+                conv_title = str(conv["title"] or "")
+
+            cur = self._conn.execute(
+                "INSERT INTO messages(run_id, thread_id, role, content, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (run_id, tid, role, content, json.dumps(meta_dict, ensure_ascii=False), ts),
+            )
+            if role == "user" and (conv_title == "New conversation" or (conv_title == "General" and tid != "default")):
+                snippet = " ".join((content or "").strip().split())[:44].strip()
+                if snippet:
+                    self._conn.execute(
+                        "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                        (snippet, ts, tid),
+                    )
+                else:
+                    self._conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (ts, tid))
+            else:
+                self._conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (ts, tid))
             self._conn.commit()
             return int(cur.lastrowid or 0)
 
-    def list_messages(self, limit: int = 30) -> list[dict[str, Any]]:
-        rows = self._rows("SELECT * FROM messages ORDER BY id DESC LIMIT ?", (limit,))
+    def list_messages(self, limit: int = 30, thread_id: str = "") -> list[dict[str, Any]]:
+        tid = (thread_id or "").strip()
+        if tid:
+            rows = self._rows(
+                "SELECT * FROM messages WHERE thread_id = ? ORDER BY id DESC LIMIT ?",
+                (tid, limit),
+            )
+        else:
+            rows = self._rows("SELECT * FROM messages ORDER BY id DESC LIMIT ?", (limit,))
         rows.reverse()
         for r in rows:
             r["meta"] = json.loads(r["meta_json"] or "{}")
         return rows
 
-    def clear_messages(self) -> None:
+    def clear_messages(self, thread_id: str = "") -> None:
+        tid = (thread_id or "").strip()
         with self._lock:
-            self._conn.execute("DELETE FROM messages")
+            if tid:
+                self._conn.execute("DELETE FROM messages WHERE thread_id = ?", (tid,))
+            else:
+                self._conn.execute("DELETE FROM messages")
             self._conn.commit()
+
+    def upsert_user_memory(
+        self,
+        *,
+        category: str,
+        key: str,
+        value: str,
+        source: str = "agent",
+    ) -> dict[str, Any]:
+        cat = (category or "facts").strip().lower()
+        if cat not in self._MEMORY_CATEGORIES:
+            cat = "facts"
+        clean_key = " ".join((key or "").strip().split())[:80]
+        clean_val = (value or "").strip()[:1200]
+        if not clean_key or not clean_val:
+            raise ValueError("Both key and value are required for user memory.")
+        ts = _now_iso()
+        with self._lock:
+            existing = self._one(
+                "SELECT * FROM user_memories WHERE category = ? AND LOWER(mem_key) = LOWER(?)",
+                (cat, clean_key),
+            )
+            if existing is not None:
+                mid = existing["id"]
+                self._conn.execute(
+                    "UPDATE user_memories SET mem_key = ?, mem_value = ?, source = ?, updated_at = ? WHERE id = ?",
+                    (clean_key, clean_val, source, ts, mid),
+                )
+            else:
+                mid = _new_id("mem")
+                self._conn.execute(
+                    """
+                    INSERT INTO user_memories(id, category, mem_key, mem_value, source, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (mid, cat, clean_key, clean_val, source, ts, ts),
+                )
+            self._conn.commit()
+            row = self._one("SELECT * FROM user_memories WHERE id = ?", (mid,))
+        return row or {}
+
+    def list_user_memories(self, category: str = "", limit: int = 60) -> list[dict[str, Any]]:
+        lim = max(1, min(200, int(limit)))
+        cat = (category or "").strip().lower()
+        if cat:
+            return self._rows(
+                "SELECT * FROM user_memories WHERE category = ? ORDER BY updated_at DESC LIMIT ?",
+                (cat, lim),
+            )
+        return self._rows("SELECT * FROM user_memories ORDER BY category ASC, updated_at DESC LIMIT ?", (lim,))
+
+    def delete_user_memory(self, mem_id_or_key: str) -> Optional[dict[str, Any]]:
+        q = (mem_id_or_key or "").strip()
+        if not q:
+            return None
+        with self._lock:
+            row = self._one(
+                "SELECT * FROM user_memories WHERE id = ? OR LOWER(mem_key) = LOWER(?) LIMIT 1",
+                (q, q),
+            )
+            if row is None:
+                return None
+            self._conn.execute("DELETE FROM user_memories WHERE id = ?", (row["id"],))
+            self._conn.commit()
+            return row
+
+    def record_agent_lesson(
+        self,
+        tool_name: str,
+        error_summary: str,
+        *,
+        max_lessons: int = 12,
+    ) -> Optional[dict[str, Any]]:
+        """Persist a concise, deduplicated lesson from an actionable tool fault so future turns avoid repeating it."""
+        tname = (tool_name or "").strip().lower()
+        clean_err = " ".join((error_summary or "").split()).strip()
+        if not tname or not clean_err:
+            return None
+        low = clean_err.lower()
+        # Skip transient network/quota/config noise; keep repeatable tool/formatting/parameter lessons.
+        if any(
+            tok in low
+            for tok in (
+                "not configured",
+                "timed out",
+                "timeout",
+                "rate limit",
+                "429",
+                "503",
+                "connectionerror",
+                "connection aborted",
+                "temporarily unavailable",
+            )
+        ):
+            return None
+
+        short_err = clean_err[:220]
+        sig = re.sub(r"[^a-z0-9]+", "_", low[:64]).strip("_")[:40] or "fault"
+        mem_key = f"{tname}:{sig}"
+        row = self.upsert_user_memory(
+            category="lesson",
+            key=mem_key,
+            value=f"When calling {tname}, avoid: {short_err}",
+            source="auto_reflect",
+        )
+        cap = max(1, int(max_lessons))
+        lessons = self.list_user_memories(category="lesson", limit=cap + 20)
+        if len(lessons) > cap:
+            with self._lock:
+                for stale in lessons[cap:]:
+                    self._conn.execute("DELETE FROM user_memories WHERE id = ?", (stale["id"],))
+                self._conn.commit()
+        return row
+
+    def format_long_term_memory_block(self, limit: int = 40) -> str:
+        rows = self.list_user_memories(limit=limit)
+        if not rows:
+            return ""
+        grouped: dict[str, list[str]] = {}
+        lessons: list[str] = []
+        for r in rows:
+            cat = str(r.get("category") or "facts")
+            if cat == "lesson":
+                lessons.append(f"- {r['mem_value']}")
+            else:
+                grouped.setdefault(cat, []).append(f"- {r['mem_key']}: {r['mem_value']}")
+        blocks: list[str] = []
+        if grouped:
+            lines = ["<long_term_memory>"]
+            for cat in sorted(grouped):
+                lines.append(f"[{cat}]")
+                lines.extend(grouped[cat])
+            lines.append("</long_term_memory>")
+            blocks.append("\n".join(lines))
+        if lessons:
+            l_lines = [
+                "<learned_lessons>",
+                "Avoid repeating these past tool/formatting faults:",
+                *lessons[:12],
+                "</learned_lessons>",
+            ]
+            blocks.append("\n".join(l_lines))
+        return "\n\n".join(blocks)
 
     def set_pref(self, key: str, value: Any) -> None:
         ts = _now_iso()
@@ -952,6 +1588,19 @@ class MemoryStore:
         if row is None:
             return default
         return json.loads(row["value_json"])
+
+    def get_assist_mode(self, default: str = "do_then_teach") -> str:
+        val = str(self.get_pref("assist_mode", default) or default).strip()
+        if val in ("do_then_teach", "socratic", "direct"):
+            return val
+        return default
+
+    def set_assist_mode(self, mode: str) -> str:
+        normalized = (mode or "").strip()
+        if normalized not in ("do_then_teach", "socratic", "direct"):
+            raise ValueError(f"Unsupported assist_mode '{mode}'. Expected do_then_teach, socratic, or direct.")
+        self.set_pref("assist_mode", normalized)
+        return normalized
 
     # -- Recorded Lectures & Flashcards --------------------------------------
     def _hydrate_lecture(self, row: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -1056,6 +1705,7 @@ class MemoryStore:
 
     def delete_lecture(self, lecture_id: str) -> bool:
         with self._lock:
+            self._delete_chunk_vecs_for_source("lecture", lecture_id)
             self._conn.execute("DELETE FROM chunks WHERE source_type = 'lecture' AND source_id = ?", (lecture_id,))
             cur = self._conn.execute("DELETE FROM lectures WHERE id = ?", (lecture_id,))
             self._conn.commit()
@@ -1114,3 +1764,210 @@ class MemoryStore:
             cur = self._conn.execute(f"DELETE FROM flashcards WHERE id IN ({placeholders})", tuple(card_ids))
             self._conn.commit()
             return int(cur.rowcount)
+
+    # -- Workspace Artifacts & Assignment Rubrics (SPEC-02) ------------------
+    def upsert_artifact(
+        self,
+        *,
+        assign_id: str,
+        course_code: str,
+        rel_path: str,
+        abs_path: str,
+        sha256: str = "",
+        produced_by: str = "agent",
+        status: str = "draft",
+        thread_id: str = "",
+    ) -> dict[str, Any]:
+        ts = _now_iso()
+        cc = (course_code or "GEN").strip().upper()
+        aid = str(assign_id).strip()
+        rp = str(rel_path).replace("\\", "/").lstrip("/")
+        with self._lock:
+            existing = self._one(
+                "SELECT * FROM workspace_artifacts WHERE assign_id = ? AND UPPER(course_code) = UPPER(?) AND rel_path = ?",
+                (aid, cc, rp),
+            )
+            if existing is not None:
+                art_id = existing["id"]
+                self._conn.execute(
+                    """
+                    UPDATE workspace_artifacts
+                    SET thread_id = CASE WHEN ? != '' THEN ? ELSE thread_id END,
+                        abs_path = ?, sha256 = ?, produced_by = ?, status = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (thread_id, thread_id, str(abs_path), sha256, produced_by, status, ts, art_id),
+                )
+            else:
+                art_id = _new_id("art")
+                self._conn.execute(
+                    """
+                    INSERT INTO workspace_artifacts(id, thread_id, assign_id, course_code, rel_path, abs_path, sha256, produced_by, status, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (art_id, thread_id, aid, cc, rp, str(abs_path), sha256, produced_by, status, ts),
+                )
+            self._conn.commit()
+            row = self._one("SELECT * FROM workspace_artifacts WHERE id = ?", (art_id,))
+        return row or {}
+
+    def get_artifact(self, artifact_id: str) -> Optional[dict[str, Any]]:
+        return self._one("SELECT * FROM workspace_artifacts WHERE id = ?", (artifact_id,))
+
+    def delete_artifact(self, artifact_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM workspace_artifacts WHERE id = ?", (artifact_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def list_artifacts(
+        self,
+        *,
+        assign_id: str = "",
+        course_code: str = "",
+        thread_id: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if assign_id.strip():
+            clauses.append("assign_id = ?")
+            params.append(assign_id.strip())
+        if course_code.strip():
+            clauses.append("UPPER(course_code) = UPPER(?)")
+            params.append(course_code.strip())
+        if thread_id.strip():
+            clauses.append("thread_id = ?")
+            params.append(thread_id.strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(500, int(limit)))
+        params.append(lim)
+        return self._rows(
+            f"SELECT * FROM workspace_artifacts {where} ORDER BY updated_at DESC LIMIT ?",
+            tuple(params),
+        )
+
+    def get_submission_by_assign(self, assign_id: str, course_code: str = "") -> Optional[dict[str, Any]]:
+        aid = str(assign_id).strip()
+        if not aid:
+            return None
+        row = self._one("SELECT * FROM submissions WHERE id = ?", (aid,))
+        if row is None and course_code.strip():
+            row = self._one(
+                "SELECT * FROM submissions WHERE id = ? AND UPPER(course_code) = UPPER(?)",
+                (f"assign_{aid}", course_code.strip()),
+            )
+        return self._hydrate_submission(row)
+
+    def upsert_rubric(
+        self,
+        assign_id: str,
+        course_code: str,
+        items: list[dict[str, Any]],
+        *,
+        assignment_title: str = "",
+        thread_id: str = "",
+    ) -> dict[str, Any]:
+        ts = _now_iso()
+        aid = str(assign_id).strip()
+        cc = (course_code or "GEN").strip().upper()
+        rubric_str = json.dumps(items, ensure_ascii=False)
+        with self._lock:
+            existing = self._one("SELECT * FROM submissions WHERE id = ?", (aid,))
+            if existing is not None:
+                self._conn.execute(
+                    """
+                    UPDATE submissions
+                    SET rubric_json = ?,
+                        course_code = CASE WHEN ? != '' THEN ? ELSE course_code END,
+                        assignment_title = CASE WHEN ? != '' THEN ? ELSE assignment_title END,
+                        thread_id = CASE WHEN ? != '' THEN ? ELSE thread_id END
+                    WHERE id = ?
+                    """,
+                    (rubric_str, cc, cc, assignment_title, assignment_title, thread_id, thread_id, aid),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO submissions(
+                        id, course_code, assignment_title, filename, file_size_kb,
+                        rubric_json, status, submitted_at, created_at,
+                        policy_warning, style_report_json, thread_id
+                    )
+                    VALUES (?, ?, ?, '', 0, ?, 'in_progress', '', ?, '', '{}', ?)
+                    """,
+                    (aid, cc, assignment_title or f"Assignment {aid}", rubric_str, ts, thread_id),
+                )
+            self._conn.commit()
+            row = self._one("SELECT * FROM submissions WHERE id = ?", (aid,))
+        return self._hydrate_submission(row) or {}
+
+    def update_submission_meta(
+        self,
+        assign_id: str,
+        course_code: str = "",
+        *,
+        policy_warning: Optional[str] = None,
+        style_report: Optional[dict[str, Any]] = None,
+        thread_id: Optional[str] = None,
+        status: Optional[str] = None,
+        assignment_title: Optional[str] = None,
+        filename: Optional[str] = None,
+    ) -> dict[str, Any]:
+        ts = _now_iso()
+        aid = str(assign_id).strip()
+        cc = (course_code or "GEN").strip().upper()
+        with self._lock:
+            existing = self._one("SELECT * FROM submissions WHERE id = ?", (aid,))
+            if existing is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO submissions(
+                        id, course_code, assignment_title, filename, file_size_kb,
+                        rubric_json, status, submitted_at, created_at,
+                        policy_warning, style_report_json, thread_id
+                    )
+                    VALUES (?, ?, ?, ?, 0, '[]', ?, '', ?, ?, ?, ?)
+                    """,
+                    (
+                        aid,
+                        cc,
+                        assignment_title or f"Assignment {aid}",
+                        filename or "",
+                        status or "in_progress",
+                        ts,
+                        policy_warning or "",
+                        json.dumps(style_report or {}, ensure_ascii=False),
+                        thread_id or "",
+                    ),
+                )
+            else:
+                updates: list[str] = []
+                params: list[Any] = []
+                if policy_warning is not None:
+                    updates.append("policy_warning = ?")
+                    params.append(policy_warning)
+                if style_report is not None:
+                    updates.append("style_report_json = ?")
+                    params.append(json.dumps(style_report, ensure_ascii=False))
+                if thread_id is not None:
+                    updates.append("thread_id = ?")
+                    params.append(thread_id)
+                if status is not None:
+                    updates.append("status = ?")
+                    params.append(status)
+                if assignment_title is not None:
+                    updates.append("assignment_title = ?")
+                    params.append(assignment_title)
+                if filename is not None:
+                    updates.append("filename = ?")
+                    params.append(filename)
+                if updates:
+                    params.append(aid)
+                    self._conn.execute(
+                        f"UPDATE submissions SET {', '.join(updates)} WHERE id = ?",
+                        tuple(params),
+                    )
+            self._conn.commit()
+            row = self._one("SELECT * FROM submissions WHERE id = ?", (aid,))
+        return self._hydrate_submission(row) or {}

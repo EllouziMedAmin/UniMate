@@ -657,20 +657,25 @@ class MoodleService:
             return self._sync_course_materials_locked(client, cid, cc, download_files=download_files)
 
     def _index_cached_file(self, mat_row: dict[str, Any], path: Path) -> int:
+        from .retrieval import extract_pages_smart, index_source_with_embeddings
+
         try:
-            pages, _ = extract_document_pages(path, filename=mat_row["filename"])
+            pages, _ = extract_pages_smart(path, filename=mat_row["filename"])
         except Exception as exc:
-            log.debug("Could not extract text from %s: %s", mat_row["filename"], exc)
+            log.warning("Could not extract text from %s: %s", mat_row["filename"], exc)
             return 0
         if not pages:
             return 0
-        return self.memory.replace_source_chunks(
+        chunk_count, _embedded = index_source_with_embeddings(
+            self.memory,
             source_type="moodle_file",
             source_id=mat_row["id"],
             course_code=mat_row["course_code"],
             title=mat_row["filename"],
             pages=pages,
+            config=self.config,
         )
+        return chunk_count
 
     def _download_and_store_locked(
         self,
@@ -988,3 +993,262 @@ class MoodleService:
             "warnings": save_res.get("warnings", []),
             "status": "draft_saved_on_moodle",
         }
+
+    # -- Messaging & forum (member A tools) ------------------------------------
+    # Read calls here never mark anything as read on Moodle.
+
+    def current_user_id(self) -> int:
+        info = self.build_client().get_site_info()
+        uid = info.get("userid")
+        if not uid:
+            raise RuntimeError("Moodle did not return the current user id.")
+        return int(uid)
+
+    def get_self_conversation_id(self) -> int:
+        """ID of the user's private 'self' conversation (notes to yourself; notifies nobody)."""
+        client = self.build_client()
+        uid = int(client.get_site_info().get("userid") or 0)
+        res = client.call("core_message_get_self_conversation", {"userid": uid})
+        cid = res.get("id") if isinstance(res, dict) else None
+        if not cid:
+            raise RuntimeError("Could not find your Moodle self-conversation.")
+        return int(cid)
+
+    @staticmethod
+    def _conversation_title(conv: dict[str, Any], my_uid: int) -> str:
+        if conv.get("name"):
+            return strip_html(str(conv["name"]))
+        others = [m for m in conv.get("members") or [] if int(m.get("id") or 0) != my_uid]
+        if not others:
+            return "Yourself (private notes)"
+        return ", ".join(str(m.get("fullname") or f"User {m.get('id')}") for m in others)
+
+    def list_conversations(self, *, limit: int = 15) -> list[dict[str, Any]]:
+        client = self.build_client()
+        uid = int(client.get_site_info().get("userid") or 0)
+        res = client.call(
+            "core_message_get_conversations",
+            {"userid": uid, "limitfrom": 0, "limitnum": max(1, min(50, int(limit))), "mergeself": 1},
+        )
+        out: list[dict[str, Any]] = []
+        for conv in (res.get("conversations") or []) if isinstance(res, dict) else []:
+            msgs = conv.get("messages") or []
+            last = msgs[0] if msgs else {}
+            out.append({
+                "conversation_id": str(conv.get("id")),
+                "with": self._conversation_title(conv, uid),
+                "type": {1: "individual", 2: "group", 3: "self"}.get(int(conv.get("type") or 0), "other"),
+                "unread_count": int(conv.get("unreadcount") or 0),
+                "last_message": strip_html(str(last.get("text") or ""))[:200],
+                "last_message_at": _ts_to_local_str(last.get("timecreated")),
+            })
+        return out
+
+    def get_conversation_messages(self, conversation_id: str, *, limit: int = 20) -> dict[str, Any]:
+        cid = str(conversation_id or "").strip()
+        if not cid.isdigit():
+            raise ValueError(f"Expected numeric conversation_id (got '{conversation_id}').")
+        client = self.build_client()
+        uid = int(client.get_site_info().get("userid") or 0)
+        res = client.call(
+            "core_message_get_conversation_messages",
+            {"currentuserid": uid, "convid": int(cid), "limitfrom": 0,
+             "limitnum": max(1, min(50, int(limit))), "newest": 1},
+        )
+        members = {int(m.get("id") or 0): str(m.get("fullname") or "") for m in (res.get("members") or [])}
+        messages = []
+        for m in res.get("messages") or []:
+            sender = int(m.get("useridfrom") or 0)
+            messages.append({
+                "from": "me" if sender == uid else (members.get(sender) or f"User {sender}"),
+                "text": strip_html(str(m.get("text") or ""))[:1500],
+                "sent_at": _ts_to_local_str(m.get("timecreated")),
+            })
+        return {"conversation_id": cid, "messages": messages}
+
+    def send_to_conversation(self, conversation_id: str, text: str) -> dict[str, Any]:
+        cid = str(conversation_id or "").strip()
+        if not cid.isdigit():
+            raise ValueError(f"Expected numeric conversation_id (got '{conversation_id}').")
+        body = html.escape(str(text or "").strip()).replace("\n", "<br>")
+        if not body:
+            raise ValueError("Message text is empty.")
+        res = self.build_client().call(
+            "core_message_send_messages_to_conversation",
+            {"conversationid": int(cid), "messages[0][text]": body, "messages[0][textformat]": 1},
+            method="POST",
+        )
+        sent = res[0] if isinstance(res, list) and res else {}
+        return {"conversation_id": cid, "message_id": str(sent.get("id") or ""),
+                "sent_at": _ts_to_local_str(sent.get("timecreated"))}
+
+    def list_forum_discussions(self, course_key: str, *, limit: int = 10, query: str = "") -> list[dict[str, Any]]:
+        cid, _ = self._resolve_course_numeric_id(course_key)
+        client = self.build_client()
+        forums = client.call("mod_forum_get_forums_by_courses", {"courseids[0]": int(cid)})
+        needle = (query or "").strip().lower()
+        out: list[dict[str, Any]] = []
+        for f in forums if isinstance(forums, list) else []:
+            if not f.get("id"):
+                continue
+            res = client.call("mod_forum_get_forum_discussions", {"forumid": int(f["id"]), "perpage": 25})
+            for d in (res.get("discussions") or []) if isinstance(res, dict) else []:
+                subject = str(d.get("subject") or d.get("name") or "(No subject)")
+                preview = strip_html(str(d.get("message") or ""))
+                if needle and needle not in subject.lower() and needle not in preview.lower():
+                    continue
+                out.append({
+                    "discussion_id": str(d.get("discussion") or ""),
+                    "forum": f.get("name", "Forum"),
+                    "forum_type": str(f.get("type") or ""),
+                    "subject": subject,
+                    "author": d.get("userfullname") or "",
+                    "replies": int(d.get("numreplies") or 0),
+                    "last_activity": _ts_to_local_str(d.get("timemodified") or d.get("created")),
+                    "preview": preview[:300],
+                })
+        out.sort(key=lambda r: r["last_activity"], reverse=True)
+        return out[: max(1, min(30, int(limit)))]
+
+    def get_discussion_posts(self, discussion_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
+        did = str(discussion_id or "").strip()
+        if not did.isdigit():
+            raise ValueError(f"Expected numeric discussion_id (got '{discussion_id}').")
+        res = self.build_client().call(
+            "mod_forum_get_discussion_posts",
+            {"discussionid": int(did), "sortby": "created", "sortdirection": "ASC"},
+        )
+        posts = []
+        for p in (res.get("posts") or []) if isinstance(res, dict) else []:
+            author = p.get("author") or {}
+            posts.append({
+                "post_id": str(p.get("id") or ""),
+                "reply_to_post_id": str(p.get("parentid") or "") or None,
+                "subject": strip_html(str(p.get("subject") or "")),
+                "author": author.get("fullname") or "",
+                "posted_at": _ts_to_local_str(p.get("timecreated")),
+                "message": strip_html(str(p.get("message") or ""))[:1500],
+            })
+        return posts[: max(1, min(100, int(limit)))]
+
+    def reply_to_forum_post(self, post_id: str, *, subject: str, message: str) -> dict[str, Any]:
+        pid = str(post_id or "").strip()
+        if not pid.isdigit():
+            raise ValueError(f"Expected numeric post_id (got '{post_id}').")
+        body = html.escape(str(message or "").strip()).replace("\n", "<br>")
+        if not body:
+            raise ValueError("Reply message is empty.")
+        res = self.build_client().call(
+            "mod_forum_add_discussion_post",
+            {"postid": int(pid), "subject": str(subject or "Re:").strip() or "Re:", "message": body},
+            method="POST",
+        )
+        return {"reply_to_post_id": pid, "new_post_id": str((res or {}).get("postid") or "")}
+
+    # -- Study info (member B tools) ---------------------------------------------
+    # All read-only. None of these calls mark notifications as read or start quiz attempts.
+
+    STAFF_ROLES = {"editingteacher", "teacher", "manager", "coursecreator", "ta", "tutor", "assistant"}
+
+    def _course_ids(self, course_key: str = "") -> list[tuple[str, str]]:
+        """(moodle id, code) for one course, or for every in-progress course when course_key is empty."""
+        if (course_key or "").strip():
+            return [self._resolve_course_numeric_id(course_key)]
+        rows = [r for r in self.memory.list_courses(active_only=True) if str(r.get("moodle_id", "")).isdigit()]
+        if not rows:
+            raise ValueError("No current courses synced yet. Run moodle_sync first.")
+        return [(str(r["moodle_id"]), str(r["code"])) for r in rows]
+
+    def get_notifications(self, *, limit: int = 20, unread_only: bool = False) -> dict[str, Any]:
+        client = self.build_client()
+        uid = int(client.get_site_info().get("userid") or 0)
+        res = client.call("message_popup_get_popup_notifications",
+                          {"useridto": uid, "newestfirst": 1, "limit": max(1, min(50, int(limit))), "offset": 0})
+        out = []
+        for n in (res.get("notifications") or []) if isinstance(res, dict) else []:
+            is_read = bool(n.get("read"))
+            if unread_only and is_read:
+                continue
+            out.append({
+                "subject": strip_html(str(n.get("subject") or "")),
+                "text": strip_html(str(n.get("smallmessage") or n.get("fullmessage") or ""))[:400],
+                "from": str(n.get("component") or "").replace("mod_", ""),
+                "type": str(n.get("eventtype") or ""),
+                "time": _ts_to_local_str(n.get("timecreated")),
+                "read": is_read,
+                "link": str(n.get("contexturl") or ""),
+            })
+        unread = res.get("unreadcount") if isinstance(res, dict) else None
+        return {"notifications": out, "unread_count": int(unread if unread is not None else sum(not n["read"] for n in out))}
+
+    def list_quizzes(self, course_key: str = "") -> list[dict[str, Any]]:
+        courses = self._course_ids(course_key)
+        code_by_id = {cid: code for cid, code in courses}
+        params = {f"courseids[{i}]": int(cid) for i, (cid, _) in enumerate(courses)}
+        res = self.build_client().call("mod_quiz_get_quizzes_by_courses", params)
+        out = []
+        for q in (res.get("quizzes") or []) if isinstance(res, dict) else []:
+            out.append({
+                "quiz_id": str(q.get("id") or ""),
+                "course_code": code_by_id.get(str(q.get("course")), str(q.get("course") or "")),
+                "name": strip_html(str(q.get("name") or "")),
+                "opens": _ts_to_local_str(q.get("timeopen")),
+                "closes": _ts_to_local_str(q.get("timeclose")),
+                "time_limit_min": int(q.get("timelimit") or 0) // 60,
+                "attempts_allowed": int(q.get("attempts") or 0),  # 0 = unlimited
+                "max_grade": q.get("grade"),
+            })
+        out.sort(key=lambda r: (r["closes"] or "9999", r["name"]))
+        return out
+
+    def get_quiz_attempts(self, quiz_id: str) -> dict[str, Any]:
+        qid = str(quiz_id or "").strip()
+        if not qid.isdigit():
+            raise ValueError(f"Expected numeric quiz_id from moodle_list_quizzes (got '{quiz_id}').")
+        client = self.build_client()
+        res = client.call("mod_quiz_get_user_attempts", {"quizid": int(qid), "status": "all", "includepreviews": 0})
+        attempts = [{
+            "attempt": int(a.get("attempt") or 0),
+            "state": str(a.get("state") or ""),
+            "started": _ts_to_local_str(a.get("timestart")),
+            "finished": _ts_to_local_str(a.get("timefinish")),
+            "raw_score": a.get("sumgrades"),
+        } for a in ((res.get("attempts") or []) if isinstance(res, dict) else [])]
+        best = client.call("mod_quiz_get_user_best_grade", {"quizid": int(qid)})
+        has = bool(isinstance(best, dict) and best.get("hasgrade"))
+        return {"quiz_id": qid, "attempts": attempts, "best_grade": best.get("grade") if has else None}
+
+    def list_course_staff(self, course_key: str) -> dict[str, Any]:
+        """Teachers and assistants of a course. Students are only counted: their details never leave Moodle."""
+        cid, code = self._resolve_course_numeric_id(course_key)
+        res = self.build_client().call("core_enrol_get_enrolled_users", {"courseid": int(cid)})
+        staff, students = [], 0
+        for u in res if isinstance(res, list) else []:
+            roles = {str(r.get("shortname") or "").lower() for r in u.get("roles") or []}
+            if roles & self.STAFF_ROLES:
+                staff.append({"name": u.get("fullname") or "", "roles": sorted(roles & self.STAFF_ROLES),
+                              "email": u.get("email") or ""})
+            else:
+                students += 1
+        return {"course_code": code, "staff": staff, "student_count": students}
+
+    def get_completion_status(self, course_key: str) -> dict[str, Any]:
+        cid, code = self._resolve_course_numeric_id(course_key)
+        client = self.build_client()
+        uid = int(client.get_site_info().get("userid") or 0)
+        res = client.call("core_completion_get_activities_completion_status", {"courseid": int(cid), "userid": uid})
+        names = {}
+        for sec in client.get_course_contents(int(cid)):
+            for m in sec.get("modules") or []:
+                names[int(m.get("id") or 0)] = (strip_html(str(m.get("name") or "")), str(sec.get("name") or ""))
+        state_txt = {0: "not done", 1: "done", 2: "passed", 3: "failed"}
+        items = []
+        for s in (res.get("statuses") or []) if isinstance(res, dict) else []:
+            cm = int(s.get("cmid") or 0)
+            name, section = names.get(cm, (f"Activity {cm}", ""))
+            items.append({"name": name, "section": section, "type": str(s.get("modname") or ""),
+                          "status": state_txt.get(int(s.get("state") or 0), "not done"),
+                          "completed_at": _ts_to_local_str(s.get("timecompleted")),
+                          "manual": int(s.get("tracking") or 0) == 1})
+        done = sum(i["status"] in ("done", "passed") for i in items)
+        return {"course_code": code, "done": done, "total": len(items), "activities": items}

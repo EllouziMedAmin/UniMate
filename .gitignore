@@ -22,7 +22,8 @@ credentials*.json
 token*.json
 
 # Local data, SQLite memory & downloaded models
-data/
+data/*
+!data/mcp_servers.example.json
 models/
 *.db
 *.sqlite
@@ -38,3 +39,12 @@ models/
 Thumbs.db
 .vscode/
 .idea/
+
+# Agent Documentation, Skills & MCP configuration
+.agents/
+AGENTS.md
+HANDOVER.md
+HANDOFF.md
+
+# Local pitch deck build artifacts (PPTX/PDF/PNGs)
+presentation/
