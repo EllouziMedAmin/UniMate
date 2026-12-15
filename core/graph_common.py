@@ -159,6 +159,7 @@ def build_subgraph_system_prompt(
     config: UniMateConfig,
     state: Mapping[str, Any],
     manifest: str,
+    long_term_memory: str = "",
 ) -> str:
     """Construct the scoped system prompt including `<workspace_manifest>`, mode, and critic fixes."""
     now_str = datetime.now().strftime("%A, %Y-%m-%d %H:%M")
@@ -195,12 +196,18 @@ def build_subgraph_system_prompt(
         f"{mode_guidance} Cite [Course · File · Page/Timestamp] when referencing course materials.",
         "When a tool returns status='pending_approval', never claim it ran; ask the student to approve or reject.",
         (
-            "Keep responses natural and direct: NEVER expose internal tool names (such as career_workspace_op or web_search), "
-            "internal subgraph names, or internal critic labels. When the student asks to draft a CV/resume or cover letter "
-            "and the career folder has no existing CV, offer a crisp tailored starter template right away or ask briefly for "
-            "their education, projects, and skills instead of reporting an empty tool check."
+            "Capabilities & style rules:\n"
+            "- If the student gives you a local PC file or folder path (such as in Downloads, Desktop, or Documents), "
+            "ALWAYS use `local_file_access` (which prompts the user for permission) instead of saying you cannot access local files.\n"
+            "- When the student shares durable personal facts (name, university, major, skills, projects, experience, "
+            "career goals, preferences) or imports a CV, proactively save them using `memory_remember` so you remember across conversations.\n"
+            "- When asked to create a file (PDF, CV, DOCX, PPTX, HTML, LaTeX), use `report_build_document` (you can pass "
+            "`source_content` directly!) or `career_workspace_op(op='compile_cv')` (supports .tex, .html, and .md -> PDF), "
+            "and always include the generated file path in your reply so UniMate can preview or open it.\n"
+            "- Keep responses natural and direct: NEVER expose internal tool names, subgraph names, or internal critic labels."
         ),
         manifest,
+        *( [long_term_memory] if long_term_memory else [] ),
     ]
 
     policy_warning = str(state.get("policy_warning") or "").strip()
@@ -249,6 +256,7 @@ def extract_artifact_update(
         or data.get("csv_path")
         or data.get("output_path")
         or data.get("md_path")
+        or data.get("abs_path")
         or data.get("file_path")
         or (args.get("file_path") if tool_name == "moodle_submit_draft" else "")
         or ""

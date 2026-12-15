@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import fitz  # type: ignore[import-untyped]
 from PIL import Image
@@ -195,5 +196,220 @@ def test_career_workspace_op_cv_tailor_compile_and_jail() -> None:
 
             ok_undo, _ = pol.undo(r_cmp.audit_id)
             assert ok_undo is True and not cv_pdf.exists()
+        finally:
+            mem.close()
+
+
+
+def test_career_md_to_pdf_and_report_inline_and_career_lookup() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        mem = MemoryStore(tmp / "career_pdf.db")
+        try:
+            bus = EventBus()
+            reg = ToolRegistry()
+            reg.register_many(build_assignment_tools(mem, data_dir=tmp, bus=bus))
+            pol = PolicyEngine(mem, reg, bus)
+
+            # 1. career_workspace_op write .md -> compile_cv -> PDF directly
+            r_w = pol.execute_or_queue(
+                "career_workspace_op",
+                {"op": "write", "rel_path": "resume_template.md", "content": "# Alex Tan\n\n- Python, PyTorch, SQL\n"},
+                run_id="r_cmd",
+                step=1,
+            )
+            assert r_w.status == "executed"
+
+            r_cmp = pol.execute_or_queue(
+                "career_workspace_op",
+                {"op": "compile_cv", "rel_path": "resume_template.md", "output_name": "Alex_Resume.pdf"},
+                run_id="r_cmd",
+                step=2,
+            )
+            assert r_cmp.status == "executed", r_cmp.summary
+            pdf1 = Path(r_cmp.llm_payload["data"]["abs_path"])
+            assert pdf1.is_file() and pdf1.read_bytes()[:5] == b"%PDF-"
+
+            # 2. report_build_document resolves data/career/*.md AND supports inline source_content without assign_id
+            r_rep1 = pol.execute_or_queue(
+                "report_build_document",
+                {"source_md_path": "data/career/resume_template.md", "output_format": "pdf", "output_name": "Alex_Via_Report.pdf"},
+                run_id="r_cmd",
+                step=3,
+            )
+            assert r_rep1.status == "executed", r_rep1.summary
+            pdf2 = Path(r_rep1.llm_payload["data"]["output_path"])
+            assert pdf2.is_file() and pdf2.read_bytes()[:5] == b"%PDF-"
+
+            r_rep2 = pol.execute_or_queue(
+                "report_build_document",
+                {"source_content": "# Inline One-Step Report\n\nGenerated cleanly.", "output_format": "pdf", "output_name": "OneStep.pdf"},
+                run_id="r_cmd",
+                step=4,
+            )
+            assert r_rep2.status == "executed", r_rep2.summary
+            pdf3 = Path(r_rep2.llm_payload["data"]["output_path"])
+            assert pdf3.is_file() and pdf3.read_bytes()[:5] == b"%PDF-"
+        finally:
+            mem.close()
+
+
+def test_local_file_access_confirm_gate_security_and_import() -> None:
+    import fitz
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        ext_dir = tmp / "user_downloads"
+        ext_dir.mkdir()
+        sample_pdf = ext_dir / "Sample_Resume.pdf"
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((72, 72), "Mohamed Amine Ellouzi - Data Science Student - Python PyTorch SQL")
+        doc.save(str(sample_pdf))
+        doc.close()
+
+        mem = MemoryStore(tmp / "local_access.db")
+        try:
+            bus = EventBus()
+            reg = ToolRegistry()
+            reg.register_many(build_assignment_tools(mem, data_dir=tmp / "data", bus=bus))
+            pol = PolicyEngine(mem, reg, bus)
+
+            # Security blocklist rejects sensitive files/dirs immediately before queueing approval
+            for bad in (
+                str(tmp / ".env"),
+                str(tmp / "moodle_config.json"),
+                str(tmp / ".ssh" / "id_rsa"),
+                r"C:\Windows\System32\drivers\etc\hosts",
+            ):
+                r_bad = pol.execute_or_queue("local_file_access", {"op": "read", "path": bad}, run_id="r_sec", step=1)
+                assert r_bad.status == "denied"
+                assert mem.list_approvals(status="pending") == []
+
+            # Safe user file queues CONFIRM approval first (quotes stripped transparently)
+            r_q = pol.execute_or_queue(
+                "local_file_access",
+                {"op": "read", "path": f'"{sample_pdf}"'},
+                run_id="r_lfa",
+                step=1,
+            )
+            assert r_q.status == "pending_approval"
+            assert r_q.risk_tier == RiskTier.CONFIRM
+            assert r_q.approval is not None
+            assert "Sample_Resume.pdf" in r_q.approval["title"]
+
+            out = pol.approve(r_q.approval["id"])
+            assert out.status == "executed"
+            assert "Mohamed Amine Ellouzi" in out.llm_payload["data"]["content"]
+
+            # Folder list after approval
+            r_list_q = pol.execute_or_queue("local_file_access", {"op": "list", "path": str(ext_dir)}, run_id="r_lfa", step=2)
+            assert r_list_q.status == "pending_approval"
+            out_list = pol.approve(r_list_q.approval["id"])
+            assert out_list.status == "executed"
+            assert any(e["name"] == "Sample_Resume.pdf" for e in out_list.llm_payload["data"]["entries"])
+
+            # Import to career copies to data/career/ AND returns extracted text
+            r_imp_q = pol.execute_or_queue(
+                "local_file_access",
+                {"op": "import_to_career", "path": str(sample_pdf)},
+                run_id="r_lfa",
+                step=3,
+            )
+            assert r_imp_q.status == "pending_approval"
+            out_imp = pol.approve(r_imp_q.approval["id"])
+            assert out_imp.status == "executed"
+            copied = Path(out_imp.llm_payload["data"]["abs_path"])
+            assert copied.is_file()
+            assert "Data Science Student" in out_imp.llm_payload["data"]["content"]
+        finally:
+            mem.close()
+
+
+def test_long_term_memory_threads_and_ui_preview_attach() -> None:
+    import fitz
+    from PySide6.QtWidgets import QApplication, QPushButton
+    from tools.workspace_tools import build_workspace_tools
+    from ui.companion_window import MascotWindow, _FilePreviewDialog
+
+    _app = QApplication.instance() or QApplication([])
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        mem = MemoryStore(tmp / "mem_threads.db")
+        try:
+            # 1. Long-term memory tools + formatting
+            reg = ToolRegistry()
+            reg.register_many(build_workspace_tools(mem))
+            pol = PolicyEngine(mem, reg, EventBus())
+
+            r_rem = pol.execute_or_queue(
+                "memory_remember",
+                {"category": "skills", "key": "core_stack", "value": "Python, PyTorch, LangGraph, R"},
+                run_id="r_m",
+                step=1,
+            )
+            assert r_rem.status == "executed"
+            block = mem.format_long_term_memory_block()
+            assert "<long_term_memory>" in block
+            assert "core_stack: Python, PyTorch, LangGraph, R" in block
+
+            ok_undo, _ = pol.undo(r_rem.audit_id)
+            assert ok_undo is True
+            assert mem.list_user_memories() == []
+
+            mem.upsert_user_memory(category="profile", key="name", value="Amine")
+
+            # 2. Multi-conversation themed threads isolation + auto-title
+            c1 = mem.create_conversation(title="New conversation", theme="Career & CV")
+            c2 = mem.create_conversation(title="New conversation", theme="Coursework")
+            mem.add_message(role="user", content="Help me draft my DS internship CV", thread_id=c1["id"])
+            mem.add_message(role="assistant", content="Sure, let's check your resume.", thread_id=c1["id"])
+            mem.add_message(role="user", content="Explain CS301 backtracking", thread_id=c2["id"])
+
+            assert len(mem.list_messages(limit=20, thread_id=c1["id"])) == 2
+            assert len(mem.list_messages(limit=20, thread_id=c2["id"])) == 1
+            assert mem.get_conversation(c1["id"])["title"].startswith("Help me draft my DS")
+
+            # 3. Offscreen Qt: Preview/Open/Folder buttons, _FilePreviewDialog PDF render, attach & threads
+            sample_pdf = tmp / "Preview_CV.pdf"
+            doc = fitz.open()
+            doc.new_page().insert_text((72, 72), "CV Preview Page 1")
+            doc.save(str(sample_pdf))
+            doc.close()
+
+            win = MascotWindow(initial_size=112, runtime=None)
+            win.runtime = SimpleNamespace(
+                memory=mem,
+                config=SimpleNamespace(root_dir=tmp, data_dir=tmp),
+                registry=reg,
+                provider=SimpleNamespace(provider_id="test", model_name="fake"),
+                speech=SimpleNamespace(is_loaded=False),
+                watcher=SimpleNamespace(enabled=True),
+                lecture_mgr=SimpleNamespace(is_recording=False),
+                tts=SimpleNamespace(is_speaking=False, default_voice="Kore"),
+                get_moodle_status=lambda: {"configured": False},
+                get_active_thread_id=lambda: c1["id"],
+                list_conversations=lambda: mem.list_conversations(),
+                switch_conversation=lambda tid: mem.list_messages(limit=30, thread_id=tid),
+                list_long_term_memories=lambda: mem.list_user_memories(),
+            )
+            d = win.drawer
+            d.refresh_conversations()
+            assert d.cmb_thread.count() >= 2
+            d._insert_attached_path(str(sample_pdf))
+            assert str(sample_pdf) in d.input_box.text()
+
+            d.add_chat_message("assistant", f"Your CV PDF is ready at `{sample_pdf}`.")
+            btn_texts = {b.text() for b in d.chat_scroll.widget().findChildren(QPushButton)}
+            assert {"Preview", "Open", "Folder"} <= btn_texts
+
+            dlg = _FilePreviewDialog(sample_pdf, d)
+            assert dlg.body_area.widget() is not None
+            dlg.close()
+
+            d.refresh_hub_settings()
+            assert "1 remembered fact(s)" in d.lbl_mem_summary.text()
+            win.close()
         finally:
             mem.close()

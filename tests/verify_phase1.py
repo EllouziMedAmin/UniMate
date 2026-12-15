@@ -184,14 +184,14 @@ def test_tool_schemas_and_gemini_compat() -> None:
         rt = create_runtime(_tmp_cfg(Path(td)), provider=_ScriptedStubProvider([]))
         try:
             reg = rt.registry
-            assert len(reg.names()) == 55, f"Expected 55 tools, got {len(reg.names())}: {reg.names()}"
-            assert len(reg.openai_tools()) == 55
+            assert len(reg.names()) == 58, f"Expected 58 tools, got {len(reg.names())}: {reg.names()}"
+            assert len(reg.openai_tools()) == 58
 
             decls = [
                 types.FunctionDeclaration(name=s.name, description=s.description, parameters_json_schema=s.parameters)
                 for s in reg.list_specs()
             ]
-            assert len(decls) == 55
+            assert len(decls) == 58
 
             sub_spec = reg.get("moodle_submit_draft")
             assert sub_spec is not None

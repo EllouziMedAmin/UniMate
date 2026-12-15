@@ -175,10 +175,18 @@ class AgentRuntime:
             )
             return pending_approvals
 
+        generated_files: list[str] = []
+        for art in (turn.artifacts or {}).values():
+            if isinstance(art, dict) and (not art.get("run_id") or art.get("run_id") == turn.run_id):
+                p_str = str(art.get("path") or art.get("abs_path") or "").strip()
+                if p_str and Path(p_str).is_file() and p_str not in generated_files:
+                    generated_files.append(p_str)
+
         self.memory.add_message(
             role="assistant",
             content=turn.reply,
             run_id=turn.run_id,
+            thread_id=turn.thread_id,
             meta={
                 "status": turn.status,
                 "steps": turn.tool_steps,
@@ -187,6 +195,7 @@ class AgentRuntime:
                 "thread_id": turn.thread_id,
                 "route": turn.route,
                 "pending_approvals": [a["id"] for a in pending_approvals],
+                "generated_files": generated_files,
             },
         )
         self.bus.publish(
@@ -196,8 +205,10 @@ class AgentRuntime:
             provider=turn.provider,
             model=turn.model,
             steps=turn.tool_steps,
+            thread_id=turn.thread_id,
             pending_approvals=[a["id"] for a in pending_approvals],
             undoable_audits=list(turn.undoable_audits),
+            generated_files=generated_files,
         )
 
         if pending_approvals:
@@ -253,7 +264,7 @@ class AgentRuntime:
         assist_mode: Optional[AssistMode] = None,
     ) -> AgentRunResult:
         prompt = (text or "").strip()
-        tid = (thread_id or "default").strip() or "default"
+        tid = (thread_id or self.get_active_thread_id() or "default").strip() or "default"
         run_id = f"run_{uuid.uuid4().hex[:8]}"
 
         if not prompt:
@@ -269,7 +280,7 @@ class AgentRuntime:
                 thread_id=tid,
             )
 
-        self.memory.add_message(role="user", content=prompt, run_id=run_id, meta={"thread_id": tid})
+        self.memory.add_message(role="user", content=prompt, run_id=run_id, thread_id=tid, meta={"thread_id": tid})
         self.bus.publish(
             EventType.RUN_STARTED,
             run_id=run_id,
@@ -362,14 +373,49 @@ class AgentRuntime:
             return ok, msg
         return self.policy.reject_local(approval_id, reason=reason)
 
+    def get_active_thread_id(self) -> str:
+        tid = str(self.memory.get_pref("active_thread_id", "default") or "default").strip() or "default"
+        return tid
+
+    def list_conversations(self) -> list[dict[str, Any]]:
+        return self.memory.list_conversations(limit=50)
+
+    def new_conversation(self, *, title: str = "New conversation", theme: str = "General") -> dict[str, Any]:
+        conv = self.memory.create_conversation(title=title, theme=theme)
+        self.memory.set_pref("active_thread_id", conv["id"])
+        return conv
+
+    def switch_conversation(self, thread_id: str) -> list[dict[str, Any]]:
+        tid = (thread_id or "default").strip() or "default"
+        self.memory.ensure_conversation(tid)
+        self.memory.set_pref("active_thread_id", tid)
+        return self.memory.list_messages(limit=40, thread_id=tid)
+
+    def delete_conversation(self, thread_id: str) -> str:
+        tid = (thread_id or "").strip()
+        if tid:
+            self.memory.delete_conversation(tid)
+        convs = self.memory.list_conversations(limit=10)
+        next_tid = str(convs[0]["id"]) if convs else "default"
+        self.memory.ensure_conversation(next_tid)
+        self.memory.set_pref("active_thread_id", next_tid)
+        return next_tid
+
+    def list_long_term_memories(self) -> list[dict[str, Any]]:
+        return self.memory.list_user_memories(limit=60)
+
+    def delete_long_term_memory(self, mem_id: str) -> bool:
+        return self.memory.delete_user_memory(mem_id) is not None
+
     def submit_prompt(
         self,
         text: str,
         *,
-        thread_id: str = "default",
+        thread_id: Optional[str] = None,
         assist_mode: Optional[AssistMode] = None,
         from_voice: bool = False,
     ) -> Future[AgentRunResult]:
+        resolved_tid = (thread_id or self.get_active_thread_id() or "default").strip() or "default"
         cmd = (text or "").strip().lower()
         if cmd in {"/stop", "/mute", "/quiet", "/shh"}:
             self.stop_speaking()
@@ -385,7 +431,7 @@ class AgentRuntime:
                     duration_ms=0,
                     provider=self.provider.provider_id,
                     model=self.provider.model_name,
-                    thread_id=thread_id,
+                    thread_id=resolved_tid,
                 )
             )
             return fut
@@ -396,7 +442,7 @@ class AgentRuntime:
         return self._pool.submit(
             self._run_prompt_sync,
             text,
-            thread_id=thread_id,
+            thread_id=resolved_tid,
             assist_mode=assist_mode,
         )
 

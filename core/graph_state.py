@@ -61,6 +61,12 @@ SUBGRAPH_TOOLS: dict[RouteName, tuple[str, ...]] = {
         "paste_to_active_window",
         "report_build_document",
         "style_calibrate_text",
+        "local_file_access",
+        "memory_remember",
+        "memory_forget",
+        "lecture_list",
+        "lecture_get_transcript",
+        "flashcards_save",
     ),
     "assignment": (
         "moodle_status",
@@ -88,6 +94,9 @@ SUBGRAPH_TOOLS: dict[RouteName, tuple[str, ...]] = {
         "rubric_manage",
         "report_build_document",
         "style_calibrate_text",
+        "local_file_access",
+        "memory_remember",
+        "memory_forget",
         "moodle_submit_draft",
     ),
     "lecture": (
@@ -108,6 +117,8 @@ SUBGRAPH_TOOLS: dict[RouteName, tuple[str, ...]] = {
         "moodle_list_deadlines",
         "calendar_list_events",
         "moodle_status",
+        "memory_remember",
+        "memory_forget",
     ),
 }
 

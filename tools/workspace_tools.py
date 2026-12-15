@@ -196,6 +196,65 @@ def build_workspace_tools(memory: MemoryStore) -> list[ToolSpec]:
         summary = f"{args['start_at']} -> {args['end_at']}  |  {args.get('notes') or args.get('course_code', '')}".strip(" |")
         return title, summary, "Add"
 
+    def _memory_remember(args: dict[str, Any]) -> ToolResult:
+        cat = str(args.get("category") or "facts").strip().lower()
+        key = str(args.get("key") or "").strip()
+        val = str(args.get("value") or "").strip()
+        if not key or not val:
+            return ToolResult(ok=False, summary="Provide both key and value to remember.", error="missing_key_or_value")
+        existing = [
+            r for r in memory.list_user_memories(category=cat, limit=200)
+            if str(r.get("mem_key") or "").lower() == key.lower()
+        ]
+        prev = existing[0] if existing else None
+        saved = memory.upsert_user_memory(category=cat, key=key, value=val, source="agent")
+        return ToolResult(
+            ok=True,
+            summary=f"Remembered [{saved.get('category', cat)}] {saved.get('mem_key', key)}: {saved.get('mem_value', val)}.",
+            data={"memory": saved},
+            undo_data={"op": "remember", "id": saved.get("id", ""), "prev": prev},
+        )
+
+    def _memory_remember_undo(undo: dict[str, Any]) -> str:
+        prev = undo.get("prev")
+        if undo.get("id"):
+            memory.delete_user_memory(undo["id"])
+        if isinstance(prev, dict):
+            memory.upsert_user_memory(
+                category=str(prev.get("category") or "facts"),
+                key=str(prev.get("mem_key") or ""),
+                value=str(prev.get("mem_value") or ""),
+                source=str(prev.get("source") or "agent"),
+            )
+            return f"Restored previous memory '{prev.get('mem_key', '')}'."
+        return "Removed remembered fact."
+
+    def _memory_forget(args: dict[str, Any]) -> ToolResult:
+        q = str(args.get("key_or_id") or "").strip()
+        if not q:
+            return ToolResult(ok=False, summary="Provide a memory key or id to forget.", error="missing_key")
+        deleted = memory.delete_user_memory(q)
+        if deleted is None:
+            return ToolResult(ok=False, summary=f"No saved memory matched '{q}'.", error="not_found")
+        return ToolResult(
+            ok=True,
+            summary=f"Forgot [{deleted.get('category', 'facts')}] {deleted.get('mem_key', q)}.",
+            data={"deleted": deleted},
+            undo_data={"deleted": deleted},
+        )
+
+    def _memory_forget_undo(undo: dict[str, Any]) -> str:
+        d = undo.get("deleted")
+        if isinstance(d, dict):
+            memory.upsert_user_memory(
+                category=str(d.get("category") or "facts"),
+                key=str(d.get("mem_key") or ""),
+                value=str(d.get("mem_value") or ""),
+                source=str(d.get("source") or "agent"),
+            )
+            return f"Restored memory '{d.get('mem_key', '')}'."
+        return "Memory restored."
+
     return [
         ToolSpec(
             name="calendar_list_events",
@@ -310,5 +369,44 @@ def build_workspace_tools(memory: MemoryStore) -> list[ToolSpec]:
             handler=_calendar_create_block,
             undo_handler=_calendar_create_block_undo,
             preview_builder=_calendar_preview,
+        ),
+        ToolSpec(
+            name="memory_remember",
+            description=(
+                "Save or update a durable long-term fact about the user across all conversations (name, degree, "
+                "skills, projects, experience, career goals, or preferences). Supports Undo."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": ["profile", "education", "skills", "projects", "experience", "goals", "preferences", "facts"],
+                        "description": "Memory category.",
+                    },
+                    "key": {"type": "string", "description": "Short fact label (e.g. 'full_name', 'core_skills', 'university')."},
+                    "value": {"type": "string", "description": "Fact value to remember."},
+                },
+                "required": ["category", "key", "value"],
+            },
+            risk_tier=RiskTier.REVERSIBLE,
+            badge_key="notes",
+            handler=_memory_remember,
+            undo_handler=_memory_remember_undo,
+        ),
+        ToolSpec(
+            name="memory_forget",
+            description="Forget/delete a previously saved long-term personal memory by key or id (supports Undo).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "key_or_id": {"type": "string", "description": "Memory key (e.g. 'core_skills') or memory id."},
+                },
+                "required": ["key_or_id"],
+            },
+            risk_tier=RiskTier.REVERSIBLE,
+            badge_key="notes",
+            handler=_memory_forget,
+            undo_handler=_memory_forget_undo,
         ),
     ]

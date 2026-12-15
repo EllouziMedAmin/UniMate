@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 import html
+import json
 import re
+import shutil
 from pathlib import Path
 from typing import Any, Optional
 
@@ -30,6 +32,137 @@ from core.sandbox import (
 from core.tools import RiskTier, ToolResult, ToolSpec
 
 _MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
+
+_MAX_LOCAL_FILE_BYTES = 25 * 1024 * 1024
+
+_SENSITIVE_LOCAL_FILENAMES = frozenset({
+    ".env",
+    "moodle_config.json",
+    "unimate.db",
+    "unimate_checkpoints.db",
+    "credentials.json",
+    "token.json",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "ntuser.dat",
+    "sam",
+})
+
+_SENSITIVE_LOCAL_EXTS = frozenset({".pem", ".key", ".pfx", ".p12", ".kdbx", ".ppk"})
+
+_SENSITIVE_DIR_FRAGMENTS = (
+    "/.ssh/",
+    "/.aws/",
+    "/.gnupg/",
+    "/.kube/",
+    "/windows/system32/",
+    "/windows/syswow64/",
+    "/program files/",
+    "/program files (x86)/",
+    "/appdata/local/google/chrome/",
+    "/appdata/local/microsoft/edge/",
+    "/appdata/roaming/mozilla/",
+    "/appdata/roaming/microsoft/protect/",
+    "/appdata/roaming/microsoft/credentials/",
+)
+
+_OPAQUE_BINARY_EXTS = frozenset({
+    ".exe", ".dll", ".so", ".dylib", ".bin", ".zip", ".7z", ".rar", ".tar", ".gz",
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".webp", ".mp3", ".wav", ".mp4",
+    ".mkv", ".avi", ".db", ".sqlite", ".sqlite3", ".onnx", ".gguf", ".safetensors",
+})
+
+
+def _check_local_path_allowed(raw_path: str) -> tuple[Optional[Path], Optional[str]]:
+    """Validate and resolve a user-supplied PC path while blocking sensitive/system locations."""
+    cleaned = (raw_path or "").strip().strip('"').strip("'")
+    if not cleaned:
+        return None, "Provide a local file or folder path."
+    try:
+        resolved = Path(cleaned).expanduser().resolve()
+    except OSError as exc:
+        return None, f"Invalid path '{cleaned}': {exc}"
+
+    name = resolved.name.lower()
+    ext = resolved.suffix.lower()
+    if name in _SENSITIVE_LOCAL_FILENAMES or name.startswith(".env.") or ext in _SENSITIVE_LOCAL_EXTS:
+        return None, f"Blocked sensitive credential or database file '{resolved.name}'."
+
+    norm_dir = resolved.as_posix().lower().rstrip("/") + "/"
+    for frag in _SENSITIVE_DIR_FRAGMENTS:
+        if frag in norm_dir:
+            return None, f"Blocked restricted system or browser directory containing '{frag.strip('/')}'."
+    return resolved, None
+
+
+def _extract_local_document_text(path: Path, *, max_chars: int = 16_000) -> tuple[str, bool, int]:
+    """Extract clean readable text from local PDF, DOCX, PPTX, IPYNB, code, or text files."""
+    size = path.stat().st_size
+    if size > _MAX_LOCAL_FILE_BYTES:
+        raise ValueError(f"File '{path.name}' exceeds 25 MB limit ({size / (1024 * 1024):.1f} MB).")
+
+    ext = path.suffix.lower()
+    if ext == ".pdf":
+        import fitz  # type: ignore[import-untyped]
+
+        parts: list[str] = []
+        with fitz.open(str(path)) as doc:
+            for idx, page in enumerate(doc, start=1):
+                txt = (page.get_text("text") or "").strip()
+                if txt:
+                    parts.append(f"[Page {idx}]\n{txt}")
+        full_text = "\n\n".join(parts)
+    elif ext == ".docx":
+        from docx import Document  # type: ignore[import-untyped]
+
+        doc = Document(str(path))
+        blocks: list[str] = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+        for tbl in doc.tables:
+            for row in tbl.rows:
+                cells = [c.text.strip() for c in row.cells if c.text and c.text.strip()]
+                if cells:
+                    blocks.append(" | ".join(cells))
+        full_text = "\n".join(blocks)
+    elif ext == ".pptx":
+        from pptx import Presentation  # type: ignore[import-untyped]
+
+        prs = Presentation(str(path))
+        slides_txt: list[str] = []
+        for idx, slide in enumerate(prs.slides, start=1):
+            chunks: list[str] = []
+            for shape in slide.shapes:
+                if getattr(shape, "has_text_frame", False) and shape.text_frame:
+                    t = shape.text_frame.text.strip()
+                    if t:
+                        chunks.append(t)
+            if chunks:
+                slides_txt.append(f"[Slide {idx}]\n" + "\n".join(chunks))
+        full_text = "\n\n".join(slides_txt)
+    elif ext == ".ipynb":
+        nb = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        cells = nb.get("cells") or []
+        nb_parts: list[str] = []
+        for i, cell in enumerate(cells, start=1):
+            ctype = str(cell.get("cell_type") or "code")
+            src = cell.get("source") or ""
+            body = "".join(src) if isinstance(src, list) else str(src)
+            if body.strip():
+                nb_parts.append(f"[Cell {i} ({ctype})]\n{body.strip()}")
+        full_text = "\n\n".join(nb_parts)
+    elif ext in _OPAQUE_BINARY_EXTS:
+        raise ValueError(f"Unsupported binary file type '{ext}'.")
+    else:
+        raw = path.read_bytes()
+        if b"\x00" in raw[:2048]:
+            raise ValueError(f"File '{path.name}' appears to be binary and cannot be read as text.")
+        full_text = raw.decode("utf-8", errors="replace")
+
+    total = len(full_text)
+    limit = max(500, min(40_000, int(max_chars)))
+    truncated = total > limit
+    return full_text[:limit], truncated, total
 
 
 def _emit(bus: Optional[EventBus], event_type: EventType, **payload: Any) -> None:
@@ -646,9 +779,10 @@ def build_assignment_tools(
 
     # 4. report_build_document -----------------------------------------------
     def _report_build_document(args: dict[str, Any]) -> ToolResult:
-        assign_id = str(args["assign_id"]).strip()
-        course_code = str(args["course_code"]).strip().upper()
-        source_md_path = str(args["source_md_path"]).strip()
+        assign_id = str(args.get("assign_id") or "general").strip() or "general"
+        course_code = (str(args.get("course_code") or "GEN").strip().upper()) or "GEN"
+        source_md_path = str(args.get("source_md_path") or "").strip()
+        source_content = args.get("source_content")
         output_format = str(args["output_format"]).strip().lower()
         output_name = str(args["output_name"]).strip()
         thread_id = str(args.get("thread_id", "")).strip()
@@ -661,22 +795,79 @@ def build_assignment_tools(
             return ToolResult(ok=False, summary=msg, error=msg)
 
         ws_dir = resolve_workspace_dir(base_data_dir, course_code, assign_id)
-        try:
-            src_path = resolve_jailed_path(ws_dir, source_md_path)
-        except PathEscapeError as exc:
-            return ToolResult(ok=False, summary=str(exc), error=str(exc))
+        local_career_dir = (base_data_dir / "career").resolve()
+        use_career_root = False
+        src_path: Optional[Path] = None
+
+        if source_content is not None and str(source_content).strip():
+            # Allow one-step inline document generation without needing a prior write call.
+            default_ext = ".json" if (output_format == "pptx" and str(source_content).lstrip().startswith("{")) else ".md"
+            src_rel = source_md_path or f"{Path(output_name).stem or 'document'}{default_ext}"
+            norm_src = src_rel.replace("\\", "/").lstrip("./")
+            if norm_src.startswith("data/career/"):
+                use_career_root = True
+                norm_src = norm_src[len("data/career/") :]
+            elif norm_src.startswith("career/"):
+                use_career_root = True
+                norm_src = norm_src[len("career/") :]
+            elif assign_id.lower() in {"cv_draft", "career", "cv"}:
+                use_career_root = True
+            target_root = local_career_dir if use_career_root else ws_dir
+            try:
+                src_path = resolve_jailed_path(target_root, norm_src)
+            except PathEscapeError as exc:
+                return ToolResult(ok=False, summary=str(exc), error=str(exc))
+            src_path.parent.mkdir(parents=True, exist_ok=True)
+            src_path.write_text(str(source_content), encoding="utf-8")
+        else:
+            if not source_md_path:
+                msg = "Provide 'source_md_path' or inline 'source_content'."
+                return ToolResult(ok=False, summary=msg, error=msg)
+            norm_src = source_md_path.replace("\\", "/").lstrip("./")
+            if norm_src.startswith("data/career/"):
+                use_career_root = True
+                norm_src = norm_src[len("data/career/") :]
+            elif norm_src.startswith("career/"):
+                use_career_root = True
+                norm_src = norm_src[len("career/") :]
+
+            if use_career_root:
+                try:
+                    src_path = resolve_jailed_path(local_career_dir, norm_src)
+                except PathEscapeError as exc:
+                    return ToolResult(ok=False, summary=str(exc), error=str(exc))
+            else:
+                try:
+                    cand_ws = resolve_jailed_path(ws_dir, source_md_path)
+                except PathEscapeError as exc:
+                    return ToolResult(ok=False, summary=str(exc), error=str(exc))
+                if cand_ws.is_file():
+                    src_path = cand_ws
+                elif local_career_dir.exists():
+                    try:
+                        cand_car = resolve_jailed_path(local_career_dir, norm_src)
+                        if cand_car.is_file():
+                            src_path = cand_car
+                            use_career_root = True
+                    except PathEscapeError:
+                        pass
+                if src_path is None:
+                    src_path = cand_ws
+
         if not src_path.exists() or not src_path.is_file():
             msg = f"Source file not found: '{source_md_path}'."
             return ToolResult(ok=False, summary=msg, error=msg)
 
+        active_root = local_career_dir if use_career_root else ws_dir
         clean_name = Path(output_name).name
         if not clean_name.lower().endswith(f".{output_format}"):
             clean_name = f"{clean_name}.{output_format}"
-        rel_out = f"deliverables/{clean_name}"
+        rel_out = f"tailored/{clean_name}" if use_career_root else f"deliverables/{clean_name}"
         try:
-            out_path = resolve_jailed_path(ws_dir, rel_out)
+            out_path = resolve_jailed_path(active_root, rel_out)
         except PathEscapeError as exc:
             return ToolResult(ok=False, summary=str(exc), error=str(exc))
+        out_path.parent.mkdir(parents=True, exist_ok=True)
 
         prev_exists = out_path.exists() and out_path.is_file()
         prev_b64 = base64.b64encode(out_path.read_bytes()).decode("ascii") if prev_exists else ""
@@ -686,14 +877,14 @@ def build_assignment_tools(
         page_count = 0
         try:
             if output_format == "pptx":
-                res = build_pptx_deck(src_path, out_path, workspace_dir=ws_dir, theme=theme)
+                res = build_pptx_deck(src_path, out_path, workspace_dir=active_root, theme=theme)
                 if not res.ok:
                     return ToolResult(ok=False, summary=res.error, error=res.error)
                 engine_used = res.engine
                 page_count = res.page_count
             elif output_format == "docx":
                 md_text = src_path.read_text(encoding="utf-8", errors="replace")
-                _build_docx_report(md_text, ws_dir, out_path)
+                _build_docx_report(md_text, active_root, out_path)
                 engine_used = "python-docx"
             elif src_ext == ".tex":
                 res = compile_latex_to_pdf(src_path, out_path, engine=latex_engine)
@@ -709,15 +900,15 @@ def build_assignment_tools(
                 page_count = res.page_count
             else:
                 md_text = src_path.read_text(encoding="utf-8", errors="replace")
-                html_str = _markdown_to_html(md_text, ws_dir)
-                base_href = ws_dir.resolve().as_uri().rstrip("/") + "/"
+                html_str = _markdown_to_html(md_text, active_root)
+                base_href = active_root.resolve().as_uri().rstrip("/") + "/"
                 html_with_base = html_str.replace("<head>", f'<head><base href="{html.escape(base_href)}"/>', 1)
                 res = compile_html_to_pdf(html_with_base, out_path, is_file=False, landscape=landscape)
                 if res.ok:
                     engine_used = res.engine
                     page_count = res.page_count
                 else:
-                    _build_pdf_report(md_text, ws_dir, out_path)
+                    _build_pdf_report(md_text, active_root, out_path)
                     engine_used = "reportlab"
         except Exception as exc:
             msg = f"Failed to build {output_format.upper()} deliverable: {exc}"
@@ -958,6 +1149,175 @@ def build_assignment_tools(
             )
         return f"Restored '{rel_path}' prior to style calibration."
 
+    # 7. local_file_access (CONFIRM-gated access to user PC files/folders) ---
+    def _local_precheck(args: dict[str, Any]) -> Optional[str]:
+        op = str(args.get("op") or "").strip().lower()
+        if op not in {"read", "list", "import_to_career", "import_to_workspace"}:
+            return f"Unsupported local_file_access op '{op}'."
+        resolved, err = _check_local_path_allowed(str(args.get("path") or ""))
+        if err or resolved is None:
+            return err or "Blocked local path."
+        if op == "list":
+            if not resolved.exists() or not resolved.is_dir():
+                return f"Folder not found: '{resolved}'."
+        else:
+            if not resolved.exists() or not resolved.is_file():
+                return f"File not found: '{resolved}'."
+            if resolved.stat().st_size > _MAX_LOCAL_FILE_BYTES:
+                return f"File '{resolved.name}' exceeds 25 MB limit."
+            if op == "import_to_workspace":
+                if not str(args.get("course_code") or "").strip() or not str(args.get("assign_id") or "").strip():
+                    return "import_to_workspace requires both 'course_code' and 'assign_id'."
+        return None
+
+    def _local_preview(args: dict[str, Any]) -> tuple[str, str, str]:
+        op = str(args.get("op") or "read").strip().lower()
+        resolved, _ = _check_local_path_allowed(str(args.get("path") or ""))
+        disp = resolved if resolved is not None else Path(str(args.get("path") or "").strip().strip('"'))
+        if op == "list":
+            return (
+                f"List local folder: {disp.name or str(disp)}",
+                f"Allow UniMate to list files in '{disp}'?",
+                "Allow list",
+            )
+        size_kb = max(1, round(disp.stat().st_size / 1024)) if disp.is_file() else 0
+        size_hint = f" ({size_kb} KB)" if size_kb else ""
+        if op == "import_to_career":
+            return (
+                f"Import to Career: {disp.name}",
+                f"Copy '{disp}'{size_hint} into your Career workspace and read it?",
+                "Import & read",
+            )
+        if op == "import_to_workspace":
+            cc = str(args.get("course_code") or "").strip().upper()
+            aid = str(args.get("assign_id") or "").strip()
+            return (
+                f"Import file: {disp.name}",
+                f"Copy '{disp}'{size_hint} into workspace {cc}/{aid}?",
+                "Import file",
+            )
+        return (
+            f"Read local file: {disp.name}",
+            f"Allow UniMate to read '{disp}'{size_hint}?",
+            "Allow read",
+        )
+
+    def _local_file_access(args: dict[str, Any]) -> ToolResult:
+        deny = _local_precheck(args)
+        if deny is not None:
+            return ToolResult(ok=False, summary=deny, error=deny)
+
+        op = str(args.get("op") or "").strip().lower()
+        resolved, _ = _check_local_path_allowed(str(args.get("path") or ""))
+        assert resolved is not None
+        max_chars = int(args.get("max_chars") or 16_000)
+
+        if op == "list":
+            entries: list[dict[str, Any]] = []
+            for p in sorted(resolved.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))[:100]:
+                if p.name.startswith(".env") or p.name.lower() in _SENSITIVE_LOCAL_FILENAMES:
+                    continue
+                entries.append({
+                    "name": p.name,
+                    "kind": "dir" if p.is_dir() else "file",
+                    "size_kb": round(p.stat().st_size / 1024, 1) if p.is_file() else None,
+                })
+            return ToolResult(
+                ok=True,
+                summary=f"Listed {len(entries)} item(s) in '{resolved.name or str(resolved)}'.",
+                data={"path": str(resolved), "entries": entries},
+            )
+
+        if op == "read":
+            try:
+                content, truncated, total = _extract_local_document_text(resolved, max_chars=max_chars)
+            except Exception as exc:
+                return ToolResult(ok=False, summary=f"Failed to read '{resolved.name}': {exc}", error=str(exc))
+            return ToolResult(
+                ok=True,
+                summary=f"Read '{resolved.name}' ({len(content)} of {total} chars).",
+                data={
+                    "path": str(resolved),
+                    "filename": resolved.name,
+                    "content": content,
+                    "char_count": total,
+                    "truncated": truncated,
+                },
+            )
+
+        if op == "import_to_career":
+            career_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = Path(resolved.name).name
+            dest = resolve_jailed_path(career_dir, safe_name)
+            if dest != resolved:
+                shutil.copy2(resolved, dest)
+            content = ""
+            truncated = False
+            try:
+                content, truncated, _total = _extract_local_document_text(dest, max_chars=max_chars)
+            except Exception:
+                content = ""
+            norm_rel = dest.relative_to(career_dir).as_posix()
+            return ToolResult(
+                ok=True,
+                summary=f"Imported '{resolved.name}' into Career workspace as '{norm_rel}'.",
+                data={
+                    "rel_path": norm_rel,
+                    "abs_path": str(dest),
+                    "source_path": str(resolved),
+                    "content": content,
+                    "truncated": truncated,
+                },
+            )
+
+        course_code = str(args.get("course_code") or "").strip().upper()
+        assign_id = str(args.get("assign_id") or "").strip()
+        thread_id = str(args.get("thread_id") or "").strip()
+        ws_dir = resolve_workspace_dir(base_data_dir, course_code, assign_id)
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = Path(resolved.name).name
+        dest = resolve_jailed_path(ws_dir, safe_name)
+        if dest != resolved:
+            shutil.copy2(resolved, dest)
+        norm_rel = dest.relative_to(ws_dir).as_posix()
+        digest = file_sha256(dest)
+        art = memory.upsert_artifact(
+            assign_id=assign_id,
+            course_code=course_code,
+            rel_path=norm_rel,
+            abs_path=str(dest),
+            sha256=digest,
+            produced_by="user_import",
+            status="imported",
+            thread_id=thread_id,
+        )
+        _emit(
+            bus,
+            EventType.ARTIFACT_UPDATED,
+            assign_id=assign_id,
+            course_code=course_code,
+            rel_path=norm_rel,
+            sha256=digest,
+            status=art.get("status", "imported"),
+        )
+        content = ""
+        truncated = False
+        try:
+            content, truncated, _total = _extract_local_document_text(dest, max_chars=max_chars)
+        except Exception:
+            content = ""
+        return ToolResult(
+            ok=True,
+            summary=f"Imported '{resolved.name}' into {course_code}/{assign_id} as '{norm_rel}'.",
+            data={
+                "rel_path": norm_rel,
+                "abs_path": str(dest),
+                "sha256": digest,
+                "content": content,
+                "truncated": truncated,
+            },
+        )
+
     # 6. career_workspace_op (CV, cover letter, and job-application profile) -
     career_dir = (base_data_dir / "career").resolve()
 
@@ -998,21 +1358,14 @@ def build_assignment_tools(
         if op == "read":
             if not target.is_file():
                 return ToolResult(ok=False, summary=f"Career file not found: '{norm_rel}'.", error="not_found")
-            ext = target.suffix.lower()
-            if ext in {".pdf", ".docx", ".pptx"}:
-                try:
-                    from core.retrieval import extract_pages_smart
-
-                    pages, total_pages = extract_pages_smart(target, filename=target.name)
-                    text = "\n\n".join(f"[{loc}]\n{body}" for loc, body in pages)
-                except Exception as exc:
-                    return ToolResult(ok=False, summary=f"Failed to read '{norm_rel}': {exc}", error=str(exc))
-            else:
-                text = target.read_text(encoding="utf-8", errors="replace")
+            try:
+                text, truncated, _total = _extract_local_document_text(target, max_chars=16_000)
+            except Exception as exc:
+                return ToolResult(ok=False, summary=f"Failed to read '{norm_rel}': {exc}", error=str(exc))
             return ToolResult(
                 ok=True,
                 summary=f"Read career file '{norm_rel}' ({len(text)} chars).",
-                data={"rel_path": norm_rel, "abs_path": str(target), "content": text[:16_000], "truncated": len(text) > 16_000},
+                data={"rel_path": norm_rel, "abs_path": str(target), "content": text, "truncated": truncated},
             )
 
         if op in {"write", "patch"}:
@@ -1044,31 +1397,75 @@ def build_assignment_tools(
         if op == "compile_cv":
             if not target.is_file():
                 return ToolResult(ok=False, summary=f"CV source not found: '{norm_rel}'.", error="not_found")
-            out_name = Path(str(args.get("output_name") or f"{target.stem}.pdf")).name
-            if not out_name.lower().endswith(".pdf"):
-                out_name = f"{out_name}.pdf"
+            out_fmt = str(args.get("output_format") or "pdf").strip().lower()
+            if out_fmt not in {"pdf", "docx"}:
+                out_fmt = "pdf"
+            out_name = Path(str(args.get("output_name") or f"{target.stem}.{out_fmt}")).name
+            if not out_name.lower().endswith(f".{out_fmt}"):
+                out_name = f"{out_name}.{out_fmt}"
             try:
-                out_pdf = resolve_jailed_path(career_dir, f"tailored/{out_name}")
+                out_file = resolve_jailed_path(career_dir, f"tailored/{out_name}")
             except PathEscapeError as exc:
                 return ToolResult(ok=False, summary=str(exc), error=str(exc))
+            out_file.parent.mkdir(parents=True, exist_ok=True)
 
-            prev_exists = out_pdf.is_file()
-            prev_b64 = base64.b64encode(out_pdf.read_bytes()).decode("ascii") if prev_exists else ""
-            if target.suffix.lower() == ".tex":
-                res = compile_latex_to_pdf(target, out_pdf, engine=str(args.get("latex_engine") or "auto"))
-            elif target.suffix.lower() in {".html", ".htm"}:
-                res = compile_html_to_pdf(target, out_pdf, is_file=True)
+            prev_exists = out_file.is_file()
+            prev_b64 = base64.b64encode(out_file.read_bytes()).decode("ascii") if prev_exists else ""
+            ext = target.suffix.lower()
+            engine_used = out_fmt
+            page_count = 0
+            if out_fmt == "docx":
+                md_text = target.read_text(encoding="utf-8", errors="replace")
+                _build_docx_report(md_text, career_dir, out_file)
+                engine_used = "python-docx"
+            elif ext == ".tex":
+                res = compile_latex_to_pdf(target, out_file, engine=str(args.get("latex_engine") or "auto"))
+                if not res.ok:
+                    return ToolResult(ok=False, summary=res.error, data={"log": res.log}, error=res.error)
+                engine_used = res.engine
+                page_count = res.page_count
+            elif ext in {".html", ".htm"}:
+                res = compile_html_to_pdf(target, out_file, is_file=True)
+                if not res.ok:
+                    return ToolResult(ok=False, summary=res.error, error=res.error)
+                engine_used = res.engine
+                page_count = res.page_count
+            elif ext in {".md", ".markdown", ".txt"}:
+                md_text = target.read_text(encoding="utf-8", errors="replace")
+                html_str = _markdown_to_html(md_text, career_dir)
+                res = compile_html_to_pdf(html_str, out_file, is_file=False)
+                if res.ok:
+                    engine_used = res.engine
+                    page_count = res.page_count
+                else:
+                    _build_pdf_report(md_text, career_dir, out_file)
+                    engine_used = "reportlab"
             else:
-                return ToolResult(ok=False, summary="compile_cv supports .tex or .html/.htm source files.", error="unsupported_ext")
+                return ToolResult(
+                    ok=False,
+                    summary="compile_cv supports .tex, .html/.htm, .md, or .txt source files.",
+                    error="unsupported_ext",
+                )
 
-            if not res.ok:
-                return ToolResult(ok=False, summary=res.error, data={"log": res.log}, error=res.error)
-            rel_pdf = out_pdf.relative_to(career_dir).as_posix()
+            size_kb = max(1, round(out_file.stat().st_size / 1024))
+            rel_out = out_file.relative_to(career_dir).as_posix()
             return ToolResult(
                 ok=True,
-                summary=f"Compiled CV '{rel_pdf}' via {res.engine} ({res.size_kb} KB, {res.page_count} page(s)).",
-                data={"rel_path": rel_pdf, "abs_path": str(out_pdf), "size_kb": res.size_kb, "page_count": res.page_count, "engine": res.engine},
-                undo_data={"op": "compile_cv", "abs_path": str(out_pdf), "prev_exists": prev_exists, "prev_b64": prev_b64, "rel_path": rel_pdf},
+                summary=f"Compiled CV '{rel_out}' via {engine_used} ({size_kb} KB, {page_count} page(s)).",
+                data={
+                    "rel_path": rel_out,
+                    "abs_path": str(out_file),
+                    "size_kb": size_kb,
+                    "page_count": page_count,
+                    "engine": engine_used,
+                },
+                undo_data={
+                    "op": "compile_cv",
+                    "abs_path": str(out_file),
+                    "prev_exists": prev_exists,
+                    "prev_b64": prev_b64,
+                    "rel_path": rel_out,
+                },
             )
 
         return ToolResult(ok=False, summary=f"Unknown career_workspace_op '{op}'.", error="invalid_op")
@@ -1187,21 +1584,23 @@ def build_assignment_tools(
         ToolSpec(
             name="report_build_document",
             description=(
-                "Compile a workspace source file (.md, .tex, .html, or slide .json/.md) into a deliverable "
-                ".pdf (via TinyTeX LaTeX or Chromium HTML->PDF), .docx, or .pptx deck under deliverables/."
+                "Compile a document source (.md, .tex, .html, or slide .json) from an assignment workspace OR "
+                "data/career/ (or pass inline 'source_content' directly) into a real .pdf (TinyTeX/Chromium), .docx, "
+                "or .pptx deck."
             ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "assign_id": {"type": "string", "description": "Assignment identifier."},
-                    "course_code": {"type": "string", "description": "Course code."},
-                    "source_md_path": {"type": "string", "description": "Relative path to source file (.md, .tex, .html, or .json) in workspace."},
+                    "assign_id": {"type": "string", "description": "Optional workspace identifier (default 'general')."},
+                    "course_code": {"type": "string", "description": "Optional course code (default 'GEN')."},
+                    "source_md_path": {"type": "string", "description": "Path to existing source file (.md, .tex, .html, or .json) in workspace or data/career/."},
+                    "source_content": {"type": "string", "description": "Optional inline Markdown/LaTeX/HTML/JSON content to write and compile immediately."},
                     "output_format": {
                         "type": "string",
                         "enum": ["pdf", "docx", "pptx"],
                         "description": "Target deliverable format.",
                     },
-                    "output_name": {"type": "string", "description": "Output filename (placed in deliverables/)."},
+                    "output_name": {"type": "string", "description": "Output filename (e.g. 'CV_Tailored.pdf')."},
                     "theme": {
                         "type": "string",
                         "enum": ["modern_dark", "clean_light", "academic_navy"],
@@ -1215,7 +1614,7 @@ def build_assignment_tools(
                     },
                     "thread_id": {"type": "string", "description": "Optional thread_id."},
                 },
-                "required": ["assign_id", "course_code", "source_md_path", "output_format", "output_name"],
+                "required": ["output_format", "output_name"],
             },
             risk_tier=RiskTier.REVERSIBLE,
             badge_key="notes",
@@ -1226,8 +1625,8 @@ def build_assignment_tools(
             name="career_workspace_op",
             description=(
                 "Manage the student's private career/CV workspace (data/career/): read base CV/resume/profile "
-                "(.tex, .md, .pdf, .docx), write or patch tailored LaTeX/HTML CVs or cover letters, and compile "
-                "them to PDF via TinyTeX or Chromium."
+                "(.tex, .md, .pdf, .docx), write or patch tailored CVs/cover letters, and compile .tex, .html, or .md "
+                "directly into PDF (via TinyTeX/Chromium) or DOCX under data/career/tailored/."
             ),
             parameters={
                 "type": "object",
@@ -1241,7 +1640,8 @@ def build_assignment_tools(
                     "content": {"type": "string", "description": "Full text (for write)."},
                     "target": {"type": "string", "description": "Exact snippet to replace (for patch)."},
                     "replacement": {"type": "string", "description": "Replacement text (for patch)."},
-                    "output_name": {"type": "string", "description": "Optional PDF filename under tailored/ (for compile_cv)."},
+                    "output_name": {"type": "string", "description": "Optional output filename under tailored/ (for compile_cv)."},
+                    "output_format": {"type": "string", "enum": ["pdf", "docx"], "description": "Optional output format for compile_cv (default pdf)."},
                     "latex_engine": {"type": "string", "enum": ["auto", "pdflatex", "xelatex"], "description": "Optional LaTeX engine."},
                 },
                 "required": ["op"],
@@ -1281,5 +1681,34 @@ def build_assignment_tools(
             badge_key="notes",
             handler=_style_calibrate_text,
             undo_handler=_undo_style_calibrate,
+        ),
+        ToolSpec(
+            name="local_file_access",
+            description=(
+                "Permission-gated (CONFIRM) access to read a user-specified file or list a folder anywhere safe on "
+                "this PC (Downloads, Desktop, Documents, etc.), or import a resume/document into data/career/ or an "
+                "assignment workspace. Supports PDF, DOCX, PPTX, IPYNB, LaTeX, Markdown, and source/text files."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "op": {
+                        "type": "string",
+                        "enum": ["read", "list", "import_to_career", "import_to_workspace"],
+                        "description": "Operation to perform once the user approves.",
+                    },
+                    "path": {"type": "string", "description": "Full local PC file or folder path (quotes optional)."},
+                    "max_chars": {"type": "integer", "description": "Optional max characters to extract (default 16000)."},
+                    "course_code": {"type": "string", "description": "Required for import_to_workspace."},
+                    "assign_id": {"type": "string", "description": "Required for import_to_workspace."},
+                    "thread_id": {"type": "string", "description": "Optional thread_id."},
+                },
+                "required": ["op", "path"],
+            },
+            risk_tier=RiskTier.CONFIRM,
+            badge_key="notes",
+            handler=_local_file_access,
+            preview_builder=_local_preview,
+            precheck=_local_precheck,
         ),
     ]

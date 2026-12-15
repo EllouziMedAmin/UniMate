@@ -30,6 +30,9 @@ _NON_ASSIGNMENT_TOOLS = frozenset({
     "web_fetch_page",
     "email_draft",
     "paste_to_active_window",
+    "local_file_access",
+    "memory_remember",
+    "memory_forget",
 })
 
 

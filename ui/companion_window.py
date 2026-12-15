@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import re
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QColor,
+    QDesktopServices,
     QGuiApplication,
     QIcon,
+    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -21,11 +26,14 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMenu,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizeGrip,
@@ -209,6 +217,221 @@ QMenu::item { padding: 5px 14px; border-radius: 6px; }
 QMenu::item:selected { background: rgba(255,255,255,18); }
 QMenu::separator { height: 1px; background: rgba(255,255,255,14); margin: 4px 8px; }
 """
+
+
+_CONVERSATION_THEMES: tuple[str, ...] = ("General", "Career & CV", "Coursework", "Research", "Study Plan")
+
+_FILE_EXT_PAT = r"(?:pdf|docx|pptx|tex|html|htm|md|markdown|txt|csv|json|eml|py|ipynb)"
+_QUOTED_PATH_RE = re.compile(rf"[`\"']([^`\"'\n]+?\.{_FILE_EXT_PAT})[`\"']", re.IGNORECASE)
+_WIN_PATH_IN_TEXT_RE = re.compile(rf"([A-Za-z]:\\[^\n`\"'<>|*?]+?\.{_FILE_EXT_PAT})", re.IGNORECASE)
+_REL_DATA_PATH_RE = re.compile(rf"\b((?:data|career)[/\\][^\s`\"'<>|*?]+?\.{_FILE_EXT_PAT})\b", re.IGNORECASE)
+
+
+def _extract_existing_local_files(
+    raw_text: str,
+    *,
+    extra_paths: Optional[list[str]] = None,
+    root_dir: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
+) -> list[Path]:
+    """Resolve existing generated/referenced local files from turn metadata or markdown text."""
+    candidates: list[str] = list(extra_paths or [])
+    txt = raw_text or ""
+    for pat in (_QUOTED_PATH_RE, _WIN_PATH_IN_TEXT_RE, _REL_DATA_PATH_RE):
+        candidates.extend(m.group(1) for m in pat.finditer(txt))
+
+    found: list[Path] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        clean = (raw or "").strip().strip(".,;:)")
+        if not clean or clean.startswith(("http://", "https://")):
+            continue
+        p = Path(clean)
+        trials: list[Path] = [p]
+        if not p.is_absolute():
+            if data_dir is not None:
+                trials.append(data_dir / clean)
+            if root_dir is not None:
+                trials.append(root_dir / clean)
+        for cand in trials:
+            try:
+                res = cand.resolve()
+                if res.is_file():
+                    key = str(res).lower()
+                    if key not in seen:
+                        seen.add(key)
+                        found.append(res)
+                    break
+            except OSError:
+                continue
+        if len(found) >= 4:
+            break
+    return found
+
+
+def _open_path_on_pc(path: Path) -> None:
+    QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
+
+
+def _reveal_path_in_folder(path: Path) -> None:
+    res = path.resolve()
+    if sys.platform == "win32":
+        try:
+            subprocess.Popen(["explorer", "/select,", str(res)])
+            return
+        except Exception:
+            pass
+    QDesktopServices.openUrl(QUrl.fromLocalFile(str(res.parent)))
+
+
+class _FilePreviewDialog(QDialog):
+    """Lightweight dark-themed in-app document viewer with Open on PC & Folder buttons."""
+
+    def __init__(self, file_path: Path, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.file_path = file_path.resolve()
+        self.setWindowTitle(f"{APP_NAME} — {self.file_path.name}")
+        self.resize(640, 720)
+        self.setStyleSheet(GLASS_STYLE + " QDialog { background: #0d0e13; color: #f4f4f5; }")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        title_lbl = QLabel(self.file_path.name, objectName="title")
+        title_lbl.setWordWrap(True)
+        hdr.addWidget(title_lbl, 1)
+
+        btn_open = QPushButton("↗ Open on PC", objectName="primary")
+        btn_open.setCursor(Qt.PointingHandCursor)
+        btn_open.clicked.connect(lambda: _open_path_on_pc(self.file_path))
+        hdr.addWidget(btn_open)
+
+        btn_dir = QPushButton("Folder", objectName="smallBtn")
+        btn_dir.setCursor(Qt.PointingHandCursor)
+        btn_dir.clicked.connect(lambda: _reveal_path_in_folder(self.file_path))
+        hdr.addWidget(btn_dir)
+
+        btn_close = QPushButton("Close", objectName="smallBtn")
+        btn_close.setCursor(Qt.PointingHandCursor)
+        btn_close.clicked.connect(self.accept)
+        hdr.addWidget(btn_close)
+        lay.addLayout(hdr)
+
+        path_lbl = QLabel(str(self.file_path), objectName="muted")
+        path_lbl.setWordWrap(True)
+        lay.addWidget(path_lbl)
+
+        self.body_area = QScrollArea()
+        self.body_area.setWidgetResizable(True)
+        lay.addWidget(self.body_area, 1)
+        self._populate_preview()
+
+    def _populate_preview(self) -> None:
+        ext = self.file_path.suffix.lower()
+        if ext == ".pdf":
+            container = QWidget()
+            cl = QVBoxLayout(container)
+            cl.setContentsMargins(6, 6, 6, 6)
+            cl.setSpacing(10)
+            try:
+                import fitz  # type: ignore[import-untyped]
+
+                with fitz.open(str(self.file_path)) as doc:
+                    total = len(doc)
+                    shown = min(total, 20)
+                    for idx in range(shown):
+                        page = doc[idx]
+                        pix = page.get_pixmap(matrix=fitz.Matrix(1.35, 1.35), alpha=False)
+                        img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy()
+                        pm = QPixmap.fromImage(img)
+                        lbl = QLabel()
+                        lbl.setAlignment(Qt.AlignCenter)
+                        lbl.setPixmap(pm)
+                        lbl.setStyleSheet("background: #ffffff; border-radius: 4px; padding: 2px;")
+                        cl.addWidget(lbl)
+                    if total > shown:
+                        cl.addWidget(QLabel(f"Showing first {shown} of {total} pages. Click 'Open on PC' to view all.", objectName="muted"))
+                cl.addStretch(1)
+                self.body_area.setWidget(container)
+                return
+            except Exception as exc:
+                fallback = QLabel(f"Could not render PDF preview: {exc}\n\nClick 'Open on PC' to view it.", objectName="muted")
+                fallback.setWordWrap(True)
+                cl.addWidget(fallback)
+                self.body_area.setWidget(container)
+                return
+
+        if ext in {".md", ".markdown"}:
+            md_txt = self.file_path.read_text(encoding="utf-8", errors="replace")
+            lbl = QLabel(render_markdown_latex_html(md_txt))
+            lbl.setTextFormat(Qt.RichText)
+            lbl.setWordWrap(True)
+            lbl.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+            lbl.setTextInteractionFlags(Qt.TextBrowserInteraction)
+            lbl.setOpenExternalLinks(True)
+            lbl.setContentsMargins(8, 8, 8, 8)
+            self.body_area.setWidget(lbl)
+            return
+
+        if ext in {".docx", ".pptx"}:
+            try:
+                from tools.assignment_tools import _extract_local_document_text
+
+                extracted, _, _ = _extract_local_document_text(self.file_path, max_chars=24_000)
+            except Exception as exc:
+                extracted = f"Click 'Open on PC' to view this {ext.upper()} file. ({exc})"
+            ed = QPlainTextEdit(extracted)
+            ed.setReadOnly(True)
+            ed.setStyleSheet("background: #14161d; color: #e4e4f5; border: 1px solid rgba(255,255,255,20); border-radius: 8px; padding: 8px;")
+            self.body_area.setWidget(ed)
+            return
+
+        text_data = self.file_path.read_text(encoding="utf-8", errors="replace")[:30_000]
+        ed = QPlainTextEdit(text_data)
+        ed.setReadOnly(True)
+        ed.setStyleSheet(
+            "background: #14161d; color: #e4e4f5; border: 1px solid rgba(255,255,255,20); "
+            "border-radius: 8px; padding: 8px; font-family: Consolas, monospace; font-size: 9pt;"
+        )
+        self.body_area.setWidget(ed)
+
+
+class _NewConversationDialog(QDialog):
+    """Compact themed dialog for starting a new conversation thread."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setWindowTitle(f"{APP_NAME} — New Conversation")
+        self.resize(320, 155)
+        self.setStyleSheet(GLASS_STYLE + " QDialog { background: #0d0e13; color: #f4f4f5; }")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+
+        lay.addWidget(QLabel("Theme", objectName="muted"))
+        self.cmb_theme = QComboBox()
+        for t in _CONVERSATION_THEMES:
+            self.cmb_theme.addItem(t, userData=t)
+        lay.addWidget(self.cmb_theme)
+
+        lay.addWidget(QLabel("Title (optional)", objectName="muted"))
+        self.inp_title = QLineEdit()
+        self.inp_title.setPlaceholderText("Auto from first message")
+        lay.addWidget(self.inp_title)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        btn_cancel = QPushButton("Cancel", objectName="smallBtn")
+        btn_cancel.clicked.connect(self.reject)
+        btn_ok = QPushButton("Create", objectName="primary")
+        btn_ok.clicked.connect(self.accept)
+        row.addWidget(btn_cancel)
+        row.addWidget(btn_ok)
+        lay.addLayout(row)
 
 
 def _esc_btn(text: str) -> str:
@@ -550,10 +773,12 @@ class _CompanionDrawer(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setStyleSheet(GLASS_STYLE)
         self.ctrl = controller
+        self.setAcceptDrops(True)
         self._is_running = False
         self._has_messages = False
         self._undo_buttons: dict[str, QPushButton] = {}
         self._speak_buttons: list[tuple[QPushButton, str]] = []
+        self._syncing_threads = False
         self._rec_started_mono: float = 0.0
         self._rec_course: str = ""
         self._syncing_audio_ui = False
@@ -668,6 +893,23 @@ class _CompanionDrawer(QWidget):
         lay.setContentsMargins(0, 2, 0, 0)
         lay.setSpacing(6)
 
+        # Conversation thread switcher bar (themed multi-chat history)
+        thread_row = QHBoxLayout()
+        thread_row.setSpacing(4)
+        self.cmb_thread = QComboBox()
+        self.cmb_thread.setToolTip("Switch conversation thread")
+        self.cmb_thread.currentIndexChanged.connect(self._on_thread_changed)
+        self.btn_new_thread = QToolButton(text="+", toolTip="New themed conversation")
+        self.btn_new_thread.setCursor(Qt.PointingHandCursor)
+        self.btn_new_thread.clicked.connect(self._on_new_thread)
+        self.btn_del_thread = QToolButton(text="✕", toolTip="Delete current conversation")
+        self.btn_del_thread.setCursor(Qt.PointingHandCursor)
+        self.btn_del_thread.clicked.connect(self._on_delete_thread)
+        thread_row.addWidget(self.cmb_thread, 1)
+        thread_row.addWidget(self.btn_new_thread)
+        thread_row.addWidget(self.btn_del_thread)
+        lay.addLayout(thread_row)
+
         # Assist mode toggle (persisted to preferences.assist_mode) + live step pill
         mode_row = QHBoxLayout()
         mode_row.setSpacing(5)
@@ -730,8 +972,12 @@ class _CompanionDrawer(QWidget):
         in_row = QHBoxLayout()
         in_row.setSpacing(5)
         self.input_box = QLineEdit()
-        self.input_box.setPlaceholderText("Ask anything...")
+        self.input_box.setPlaceholderText("Ask anything or drop a file...")
         self.input_box.returnPressed.connect(self._submit_input)
+        self.btn_attach = QPushButton("📎", objectName="voiceBtn")
+        self.btn_attach.setToolTip("Attach a local file (PDF, DOCX, TEX, MD...)")
+        self.btn_attach.setCursor(Qt.PointingHandCursor)
+        self.btn_attach.clicked.connect(self._on_attach_clicked)
         self.btn_snip = QPushButton("✂", objectName="voiceBtn")
         self.btn_snip.setToolTip("Capture screen snip")
         self.btn_snip.setCursor(Qt.PointingHandCursor)
@@ -744,6 +990,7 @@ class _CompanionDrawer(QWidget):
         self.btn_send.setCursor(Qt.PointingHandCursor)
         self.btn_send.clicked.connect(self._on_send_or_stop)
         in_row.addWidget(self.input_box, 1)
+        in_row.addWidget(self.btn_attach)
         in_row.addWidget(self.btn_snip)
         in_row.addWidget(self.btn_voice)
         in_row.addWidget(self.btn_send)
@@ -831,7 +1078,14 @@ class _CompanionDrawer(QWidget):
         hint.setContentsMargins(12, 48, 12, 12)
         self.chat_layout.insertWidget(0, hint)
 
-    def add_chat_message(self, role: str, text: str, undo_audits: Optional[list[str]] = None, run_id: str = ""):
+    def add_chat_message(
+        self,
+        role: str,
+        text: str,
+        undo_audits: Optional[list[str]] = None,
+        run_id: str = "",
+        generated_files: Optional[list[str]] = None,
+    ):
         if role != "user" and self._stream_card is not None and (not run_id or run_id == self._stream_run):
             # The streamed card becomes the final message (full text replaces the deltas).
             assert self._stream_label is not None
@@ -840,7 +1094,7 @@ class _CompanionDrawer(QWidget):
             self._stream_label.setTextInteractionFlags(Qt.TextBrowserInteraction)
             self._stream_label.setText(render_markdown_latex_html(text))
             card = self._end_stream()
-            self._attach_card_actions(card, text, undo_audits)
+            self._attach_card_actions(card, text, undo_audits, generated_files=generated_files)
             QTimer.singleShot(10, self._scroll_chat_bottom)
             return
         if not self._has_messages:
@@ -867,15 +1121,56 @@ class _CompanionDrawer(QWidget):
         cl.addWidget(body)
 
         if not is_user:
-            self._attach_card_actions(card, text, undo_audits)
+            self._attach_card_actions(card, text, undo_audits, generated_files=generated_files)
 
         self.chat_layout.insertWidget(self.chat_layout.count() - 1, card)
         QTimer.singleShot(10, self._scroll_chat_bottom)
 
-    def _attach_card_actions(self, card: Optional[QFrame], raw_text: str, undo_audits: Optional[list[str]]):
+    def _attach_card_actions(
+        self,
+        card: Optional[QFrame],
+        raw_text: str,
+        undo_audits: Optional[list[str]],
+        *,
+        generated_files: Optional[list[str]] = None,
+    ):
         if card is None:
             return
         audits = [a for a in (undo_audits or []) if a]
+        rt = self.ctrl.runtime
+        cfg = getattr(rt, "config", None) if rt is not None else None
+        local_files = _extract_existing_local_files(
+            raw_text,
+            extra_paths=generated_files,
+            root_dir=Path(cfg.root_dir) if cfg is not None and getattr(cfg, "root_dir", None) else None,
+            data_dir=Path(cfg.data_dir) if cfg is not None and getattr(cfg, "data_dir", None) else None,
+        )
+        for fp in local_files:
+            frow = QHBoxLayout()
+            frow.setSpacing(4)
+            flbl = QLabel(f"📄 {fp.name}", objectName="muted")
+            flbl.setToolTip(str(fp))
+            frow.addWidget(flbl, 1)
+
+            btn_prev = QPushButton("Preview", objectName="smallBtn")
+            btn_prev.setCursor(Qt.PointingHandCursor)
+            btn_prev.setToolTip(f"Preview {fp.name} inside UniMate")
+            btn_prev.clicked.connect(lambda _c=False, p=fp: _FilePreviewDialog(p, self).exec())
+            frow.addWidget(btn_prev)
+
+            btn_open = QPushButton("Open", objectName="smallBtn")
+            btn_open.setCursor(Qt.PointingHandCursor)
+            btn_open.setToolTip(f"Open {fp.name} on your PC")
+            btn_open.clicked.connect(lambda _c=False, p=fp: _open_path_on_pc(p))
+            frow.addWidget(btn_open)
+
+            btn_dir = QPushButton("Folder", objectName="smallBtn")
+            btn_dir.setCursor(Qt.PointingHandCursor)
+            btn_dir.setToolTip("Show containing folder")
+            btn_dir.clicked.connect(lambda _c=False, p=fp: _reveal_path_in_folder(p))
+            frow.addWidget(btn_dir)
+            card.layout().addLayout(frow)
+
         if not raw_text.strip() and not audits:
             return
         arow = QHBoxLayout()
@@ -1000,7 +1295,107 @@ class _CompanionDrawer(QWidget):
         self._has_messages = True
         self._clear_chat_widgets()
         for row in rows:
-            self.add_chat_message(row["role"], row["content"])
+            meta = row.get("meta") or {}
+            gen_files = list(meta.get("generated_files") or []) if isinstance(meta, dict) else []
+            self.add_chat_message(row["role"], row["content"], generated_files=gen_files)
+
+    def refresh_conversations(self):
+        rt = self.ctrl.runtime
+        if rt is None or not hasattr(rt, "list_conversations"):
+            self.cmb_thread.setVisible(False)
+            self.btn_new_thread.setVisible(False)
+            self.btn_del_thread.setVisible(False)
+            return
+        self.cmb_thread.setVisible(True)
+        self.btn_new_thread.setVisible(True)
+        self.btn_del_thread.setVisible(True)
+        convs = rt.list_conversations()
+        active_id = rt.get_active_thread_id() if hasattr(rt, "get_active_thread_id") else "default"
+        self._syncing_threads = True
+        try:
+            self.cmb_thread.clear()
+            sel_idx = 0
+            for idx, c in enumerate(convs):
+                tid = str(c.get("id") or "default")
+                theme = str(c.get("theme") or "General")
+                title = str(c.get("title") or "General")
+                label = f"[{theme}] {title}" if theme else title
+                self.cmb_thread.addItem(label, userData=tid)
+                if tid == active_id:
+                    sel_idx = idx
+            self.cmb_thread.setCurrentIndex(sel_idx)
+        finally:
+            self._syncing_threads = False
+
+    def _on_thread_changed(self, idx: int):
+        if self._syncing_threads or idx < 0:
+            return
+        rt = self.ctrl.runtime
+        if rt is None or not hasattr(rt, "switch_conversation"):
+            return
+        tid = str(self.cmb_thread.itemData(idx) or "default")
+        msgs = rt.switch_conversation(tid)
+        self.load_chat_history(msgs)
+
+    def _on_new_thread(self):
+        rt = self.ctrl.runtime
+        if rt is None or not hasattr(rt, "new_conversation"):
+            return
+        dlg = _NewConversationDialog(self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        theme = str(dlg.cmb_theme.currentData() or "General")
+        title = dlg.inp_title.text().strip() or "New conversation"
+        rt.new_conversation(title=title, theme=theme)
+        self.refresh_conversations()
+        self.load_chat_history([])
+        self.input_box.setFocus()
+
+    def _on_delete_thread(self):
+        rt = self.ctrl.runtime
+        if rt is None or not hasattr(rt, "delete_conversation"):
+            return
+        tid = str(self.cmb_thread.currentData() or "default")
+        next_tid = rt.delete_conversation(tid)
+        self.refresh_conversations()
+        msgs = rt.switch_conversation(next_tid) if hasattr(rt, "switch_conversation") else []
+        self.load_chat_history(msgs)
+
+    def _insert_attached_path(self, path_str: str):
+        clean = (path_str or "").strip().strip('"')
+        if not clean:
+            return
+        cur = self.input_box.text()
+        sep = " " if (cur and not cur.endswith(" ")) else ""
+        self.input_box.setText(f'{cur}{sep}"{clean}" ')
+        self.input_box.setFocus()
+
+    def _on_attach_clicked(self):
+        start_dir = str(Path.home() / "Downloads") if (Path.home() / "Downloads").is_dir() else str(Path.home())
+        fpath, _ = QFileDialog.getOpenFileName(
+            self,
+            "Attach a file for UniMate",
+            start_dir,
+            "Documents & Code (*.pdf *.docx *.pptx *.tex *.md *.txt *.py *.ipynb *.csv *.json *.html);;All files (*.*)",
+        )
+        if fpath:
+            self._insert_attached_path(fpath)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls() and any(u.isLocalFile() for u in e.mimeData().urls()):
+            e.acceptProposedAction()
+            return
+        super().dragEnterEvent(e)
+
+    def dropEvent(self, e):
+        urls = [u for u in e.mimeData().urls() if u.isLocalFile()]
+        if urls:
+            self.select_tab("chat")
+            for u in urls[:3]:
+                self._insert_attached_path(u.toLocalFile())
+            e.acceptProposedAction()
+            return
+        super().dropEvent(e)
 
     def set_pending_approvals(self, pending: list[dict[str, Any]]):
         if not pending:
@@ -1228,6 +1623,19 @@ class _CompanionDrawer(QWidget):
         lay.addWidget(vc)
 
         # Status of local services
+        lay.addWidget(QLabel("LONG-TERM MEMORY", objectName="section"))
+        mem_card = QFrame(objectName="card")
+        mem_lay = QVBoxLayout(mem_card)
+        mem_lay.setContentsMargins(10, 9, 10, 9)
+        mem_lay.setSpacing(5)
+        self.lbl_mem_summary = QLabel("No personal memories saved yet.", objectName="muted")
+        self.lbl_mem_summary.setWordWrap(True)
+        mem_lay.addWidget(self.lbl_mem_summary)
+        self.mem_list_box = QVBoxLayout()
+        self.mem_list_box.setSpacing(3)
+        mem_lay.addLayout(self.mem_list_box)
+        lay.addWidget(mem_card)
+
         lay.addWidget(QLabel("STATUS", objectName="section"))
         sc = QFrame(objectName="card")
         sl = QVBoxLayout(sc)
@@ -1329,6 +1737,37 @@ class _CompanionDrawer(QWidget):
             f"Search: {search_label}",
         ]
         self.lbl_hub_status.setText("\n".join(lines))
+        self.refresh_long_term_memories()
+
+    def refresh_long_term_memories(self):
+        while self.mem_list_box.count():
+            it = self.mem_list_box.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        rt = self.ctrl.runtime
+        if rt is None or not hasattr(rt, "list_long_term_memories"):
+            self.lbl_mem_summary.setText("Long-term memory inactive.")
+            return
+        mems = rt.list_long_term_memories()
+        if not mems:
+            self.lbl_mem_summary.setText("No saved memories yet (tell me your name, skills, or goals anytime).")
+            return
+        self.lbl_mem_summary.setText(f"{len(mems)} remembered fact(s) shared across all conversations:")
+        for m in mems[:12]:
+            row = QWidget()
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.setSpacing(4)
+            txt = QLabel(f"[{m.get('category', 'facts')}] {m.get('mem_key', '')}: {m.get('mem_value', '')}", objectName="muted")
+            txt.setWordWrap(True)
+            btn_x = QToolButton(text="×", toolTip="Forget this memory")
+            btn_x.setFixedSize(16, 16)
+            btn_x.setStyleSheet("min-width:16px;max-width:16px;min-height:16px;max-height:16px;font-size:8pt;")
+            mid = str(m.get("id") or "")
+            btn_x.clicked.connect(lambda _c=False, i=mid: (rt.delete_long_term_memory(i), self.refresh_long_term_memories()))
+            rl.addWidget(txt, 1)
+            rl.addWidget(btn_x, 0, Qt.AlignTop)
+            self.mem_list_box.addWidget(row)
 
     def _save_profile(self):
         rt = self.ctrl.runtime
@@ -1524,12 +1963,20 @@ class MascotWindow(QWidget):
         if self.runtime is not None:
             self._bridge = QtEventBridge(self.runtime.bus, parent=self)
             self._bridge.connect_handler(self._on_agent_event)
-            self.drawer.load_chat_history(self.runtime.memory.list_messages(limit=24))
+            active_tid = self.runtime.get_active_thread_id() if hasattr(self.runtime, "get_active_thread_id") else ""
+            rows = (
+                self.runtime.memory.list_messages(limit=30, thread_id=active_tid)
+                if active_tid
+                else self.runtime.memory.list_messages(limit=24)
+            )
+            self.drawer.load_chat_history(rows)
+            self.drawer.refresh_conversations()
             self._reload_approvals()
             if self.runtime.memory.list_approvals(status="pending"):
                 self.canvas.set_state(MascotState.NEEDS_APPROVAL, bounce=False)
         else:
             self.drawer.load_chat_history([])
+            self.drawer.refresh_conversations()
 
         self._place_bottom_right()
         self._setup_tray()
@@ -1731,6 +2178,7 @@ class MascotWindow(QWidget):
                 str(p.get("text", "")),
                 undo_audits=list(p.get("undoable_audits") or []),
                 run_id=str(p.get("run_id", "")),
+                generated_files=list(p.get("generated_files") or []),
             )
 
         elif et == EventType.TOKEN_DELTA:
@@ -1810,6 +2258,7 @@ class MascotWindow(QWidget):
         elif et == EventType.RUN_FINISHED:
             self.drawer.set_running(False)
             self.drawer.set_step("")
+            self.drawer.refresh_conversations()
             self._reload_approvals()
             if self.runtime is not None and self.runtime.lecture_mgr.is_recording:
                 self.canvas.set_state(MascotState.LISTENING, bounce=False)
@@ -1911,8 +2360,13 @@ class MascotWindow(QWidget):
 
     def clear_chat_history(self):
         if self.runtime is not None:
-            self.runtime.memory.clear_messages()
+            tid = self.runtime.get_active_thread_id() if hasattr(self.runtime, "get_active_thread_id") else ""
+            if tid:
+                self.runtime.memory.clear_messages(thread_id=tid)
+            else:
+                self.runtime.memory.clear_messages()
         self.drawer.load_chat_history([])
+        self.drawer.refresh_conversations()
 
     def set_theme(self, key: str):
         self.canvas.set_theme(key)

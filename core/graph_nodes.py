@@ -70,6 +70,9 @@ _TOOL_PREFIX_STATUS: tuple[tuple[str, str], ...] = (
     ("lecture_", "Checking your notes..."),
     ("flashcards_", "Checking your notes..."),
     ("workspace_", "Checking your workspace..."),
+    ("local_file_access", "Checking your file..."),
+    ("memory_remember", "Saving to memory..."),
+    ("memory_forget", "Updating memory..."),
     ("rubric_", "Checking Rubric..."),
     ("paste_to_active_window", "Preparing to paste..."),
     ("course_search", "Searching course materials..."),
@@ -98,12 +101,13 @@ _ROUTER_SYSTEM_PROMPT = (
     '"assist_mode_override": "" | "socratic" | "direct", '
     '"override_reason": ""}\n'
     "Subgraphs:\n"
-    '- "course": Moodle sync, courses, grades, announcements, messages/forums, calendar/timetable, study planning, '
-    "live web search, career/internships/jobs, CV/resume/cover letter drafting & document export (.pdf/.docx/.pptx), "
-    "email drafting, screen-snip, and general Q&A.\n"
-    '- "assignment": graded university coursework ONLY (homework, lab reports, coursework project briefs, rubrics, '
-    "sandbox code execution, Moodle draft submission).\n"
-    '- "lecture": live lecture recording, transcripts, bookmarks, lecture notes, Anki flashcards.\n'
+    '- "course": Default General Intelligent Companion for all everyday tasks: Moodle courses/deadlines/grades/announcements, '
+    "calendar/timetable/study planning, live web search, career/internships/jobs, CV/resume/cover letter drafting, "
+    "generating real PDF/DOCX/PPTX/LaTeX/HTML files, local PC file reading/importing, saving/forgetting long-term personal memory, "
+    "email drafting, screen-snip, reading saved notes/lectures, and general Q&A.\n"
+    '- "assignment": Graded university coursework ONLY (homework briefs, assignment rubrics, coding/sandbox execution, '
+    "academic style calibration, Moodle draft submission).\n"
+    '- "lecture": Live lecture recording sessions (`lecture_start`, `lecture_stop`, `lecture_bookmark`).\n'
     "Mode override rules:\n"
     '- "socratic": only if the student explicitly asks for quiz-only, hints-only, or not to write code/answers.\n'
     '- "direct": only if the student explicitly asks to skip explanation/debrief/quiz or direct syntax fix only.\n'
@@ -373,7 +377,8 @@ def _make_agent_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[[
                 state_artifacts=state.get("artifacts"),
                 state_rubric=state.get("rubric_items"),
             )
-        sys_prompt = build_subgraph_system_prompt(scope_name, ctx.config, state, manifest)
+        ltm = ctx.memory.format_long_term_memory_block()
+        sys_prompt = build_subgraph_system_prompt(scope_name, ctx.config, state, manifest, long_term_memory=ltm)
         trimmed = trim_for_context(list(state.get("messages") or []))
         chunks = []
         for chunk in bound.stream([SystemMessage(content=sys_prompt), *trimmed]):
@@ -525,7 +530,8 @@ def _make_wrapup_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[
             iter_num=int(state.get("tool_steps") or 0),
         )
         manifest = str(state.get("workspace_manifest") or "")
-        sys_prompt = build_subgraph_system_prompt(scope_name, ctx.config, state, manifest)
+        ltm = ctx.memory.format_long_term_memory_block()
+        sys_prompt = build_subgraph_system_prompt(scope_name, ctx.config, state, manifest, long_term_memory=ltm)
         raw_msgs = list(state.get("messages") or [])
         removals: list[BaseMessage] = []
         if raw_msgs and isinstance(raw_msgs[-1], AIMessage) and getattr(raw_msgs[-1], "tool_calls", None):

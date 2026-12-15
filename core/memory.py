@@ -200,10 +200,31 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE TABLE IF NOT EXISTS messages (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id      TEXT NOT NULL DEFAULT '',
+    thread_id   TEXT NOT NULL DEFAULT 'default',
     role        TEXT NOT NULL,
     content     TEXT NOT NULL,
     meta_json   TEXT NOT NULL DEFAULT '{}',
     created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id          TEXT PRIMARY KEY,
+    title       TEXT NOT NULL DEFAULT 'New conversation',
+    theme       TEXT NOT NULL DEFAULT 'General',
+    pinned      INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_memories (
+    id          TEXT PRIMARY KEY,
+    category    TEXT NOT NULL DEFAULT 'facts',
+    mem_key     TEXT NOT NULL,
+    mem_value   TEXT NOT NULL,
+    source      TEXT NOT NULL DEFAULT 'agent',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    UNIQUE(category, mem_key)
 );
 
 CREATE TABLE IF NOT EXISTS preferences (
@@ -342,6 +363,9 @@ class MemoryStore:
             ),
             "approvals": (
                 ("thread_id", "TEXT NOT NULL DEFAULT ''"),
+            ),
+            "messages": (
+                ("thread_id", "TEXT NOT NULL DEFAULT 'default'"),
             ),
         }
         for table, specs in table_migrations.items():
@@ -1229,28 +1253,263 @@ class MemoryStore:
             self._conn.execute("UPDATE audit_log SET undone = 1 WHERE id = ?", (audit_id,))
             self._conn.commit()
 
-    # -- Chat History & Preferences ------------------------------------------
-    def add_message(self, *, role: str, content: str, run_id: str = "", meta: Optional[dict[str, Any]] = None) -> int:
+    # -- Chat History, Conversations & Long-Term Memory ----------------------
+    _MEMORY_CATEGORIES = frozenset({
+        "profile", "education", "skills", "projects", "experience", "goals", "preferences", "facts",
+    })
+
+    def ensure_conversation(
+        self,
+        thread_id: str = "default",
+        *,
+        title: str = "General",
+        theme: str = "General",
+    ) -> dict[str, Any]:
+        tid = (thread_id or "default").strip() or "default"
+        clean_title = (title or "General").strip()[:80] or "General"
+        clean_theme = (theme or "General").strip()[:40] or "General"
         ts = _now_iso()
         with self._lock:
-            cur = self._conn.execute(
-                "INSERT INTO messages(run_id, role, content, meta_json, created_at) VALUES (?, ?, ?, ?, ?)",
-                (run_id, role, content, json.dumps(meta or {}, ensure_ascii=False), ts),
+            row = self._one("SELECT * FROM conversations WHERE id = ?", (tid,))
+            if row is None:
+                self._conn.execute(
+                    "INSERT INTO conversations(id, title, theme, pinned, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)",
+                    (tid, clean_title, clean_theme, ts, ts),
+                )
+                self._conn.commit()
+                row = self._one("SELECT * FROM conversations WHERE id = ?", (tid,))
+        return row or {"id": tid, "title": clean_title, "theme": clean_theme, "pinned": 0, "created_at": ts, "updated_at": ts}
+
+    def create_conversation(
+        self,
+        *,
+        title: str = "New conversation",
+        theme: str = "General",
+        thread_id: str = "",
+    ) -> dict[str, Any]:
+        tid = (thread_id or _new_id("chat")).strip()
+        clean_title = (title or "New conversation").strip()[:80] or "New conversation"
+        clean_theme = (theme or "General").strip()[:40] or "General"
+        ts = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO conversations(id, title, theme, pinned, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)",
+                (tid, clean_title, clean_theme, ts, ts),
             )
+            self._conn.commit()
+            row = self._one("SELECT * FROM conversations WHERE id = ?", (tid,))
+        return row or {"id": tid, "title": clean_title, "theme": clean_theme, "pinned": 0, "created_at": ts, "updated_at": ts}
+
+    def get_conversation(self, thread_id: str) -> Optional[dict[str, Any]]:
+        tid = (thread_id or "").strip()
+        if not tid:
+            return None
+        return self._one("SELECT * FROM conversations WHERE id = ?", (tid,))
+
+    def list_conversations(self, limit: int = 50) -> list[dict[str, Any]]:
+        lim = max(1, min(200, int(limit)))
+        with self._lock:
+            # Ensure a 'default' row exists if messages exist or no conversations exist yet.
+            cnt = self._conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
+            if cnt == 0:
+                has_msgs = self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+                if has_msgs > 0 or cnt == 0:
+                    ts = _now_iso()
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO conversations(id, title, theme, pinned, created_at, updated_at) VALUES ('default', 'General', 'General', 0, ?, ?)",
+                        (ts, ts),
+                    )
+                    self._conn.commit()
+        return self._rows(
+            """
+            SELECT c.*, COUNT(m.id) AS message_count
+            FROM conversations c
+            LEFT JOIN messages m ON m.thread_id = c.id
+            GROUP BY c.id
+            ORDER BY c.pinned DESC, c.updated_at DESC, c.created_at DESC
+            LIMIT ?
+            """,
+            (lim,),
+        )
+
+    def rename_conversation(
+        self,
+        thread_id: str,
+        *,
+        title: Optional[str] = None,
+        theme: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        tid = (thread_id or "").strip()
+        if not tid:
+            return None
+        with self._lock:
+            row = self._one("SELECT * FROM conversations WHERE id = ?", (tid,))
+            if row is None:
+                return None
+            new_title = row["title"] if title is None else ((title or "").strip()[:80] or row["title"])
+            new_theme = row["theme"] if theme is None else ((theme or "").strip()[:40] or row["theme"])
+            self._conn.execute(
+                "UPDATE conversations SET title = ?, theme = ?, updated_at = ? WHERE id = ?",
+                (new_title, new_theme, _now_iso(), tid),
+            )
+            self._conn.commit()
+            return self._one("SELECT * FROM conversations WHERE id = ?", (tid,))
+
+    def delete_conversation(self, thread_id: str) -> bool:
+        tid = (thread_id or "").strip()
+        if not tid:
+            return False
+        with self._lock:
+            self._conn.execute("DELETE FROM messages WHERE thread_id = ?", (tid,))
+            cur = self._conn.execute("DELETE FROM conversations WHERE id = ?", (tid,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def add_message(
+        self,
+        *,
+        role: str,
+        content: str,
+        run_id: str = "",
+        meta: Optional[dict[str, Any]] = None,
+        thread_id: str = "",
+    ) -> int:
+        ts = _now_iso()
+        meta_dict = dict(meta or {})
+        tid = (thread_id or str(meta_dict.get("thread_id") or "") or "default").strip() or "default"
+        meta_dict.setdefault("thread_id", tid)
+        with self._lock:
+            conv = self._one("SELECT * FROM conversations WHERE id = ?", (tid,))
+            if conv is None:
+                default_title = "General" if tid == "default" else "New conversation"
+                self._conn.execute(
+                    "INSERT INTO conversations(id, title, theme, pinned, created_at, updated_at) VALUES (?, ?, 'General', 0, ?, ?)",
+                    (tid, default_title, ts, ts),
+                )
+                conv_title = default_title
+            else:
+                conv_title = str(conv["title"] or "")
+
+            cur = self._conn.execute(
+                "INSERT INTO messages(run_id, thread_id, role, content, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (run_id, tid, role, content, json.dumps(meta_dict, ensure_ascii=False), ts),
+            )
+            if role == "user" and (conv_title == "New conversation" or (conv_title == "General" and tid != "default")):
+                snippet = " ".join((content or "").strip().split())[:44].strip()
+                if snippet:
+                    self._conn.execute(
+                        "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                        (snippet, ts, tid),
+                    )
+                else:
+                    self._conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (ts, tid))
+            else:
+                self._conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (ts, tid))
             self._conn.commit()
             return int(cur.lastrowid or 0)
 
-    def list_messages(self, limit: int = 30) -> list[dict[str, Any]]:
-        rows = self._rows("SELECT * FROM messages ORDER BY id DESC LIMIT ?", (limit,))
+    def list_messages(self, limit: int = 30, thread_id: str = "") -> list[dict[str, Any]]:
+        tid = (thread_id or "").strip()
+        if tid:
+            rows = self._rows(
+                "SELECT * FROM messages WHERE thread_id = ? ORDER BY id DESC LIMIT ?",
+                (tid, limit),
+            )
+        else:
+            rows = self._rows("SELECT * FROM messages ORDER BY id DESC LIMIT ?", (limit,))
         rows.reverse()
         for r in rows:
             r["meta"] = json.loads(r["meta_json"] or "{}")
         return rows
 
-    def clear_messages(self) -> None:
+    def clear_messages(self, thread_id: str = "") -> None:
+        tid = (thread_id or "").strip()
         with self._lock:
-            self._conn.execute("DELETE FROM messages")
+            if tid:
+                self._conn.execute("DELETE FROM messages WHERE thread_id = ?", (tid,))
+            else:
+                self._conn.execute("DELETE FROM messages")
             self._conn.commit()
+
+    def upsert_user_memory(
+        self,
+        *,
+        category: str,
+        key: str,
+        value: str,
+        source: str = "agent",
+    ) -> dict[str, Any]:
+        cat = (category or "facts").strip().lower()
+        if cat not in self._MEMORY_CATEGORIES:
+            cat = "facts"
+        clean_key = " ".join((key or "").strip().split())[:80]
+        clean_val = (value or "").strip()[:1200]
+        if not clean_key or not clean_val:
+            raise ValueError("Both key and value are required for user memory.")
+        ts = _now_iso()
+        with self._lock:
+            existing = self._one(
+                "SELECT * FROM user_memories WHERE category = ? AND LOWER(mem_key) = LOWER(?)",
+                (cat, clean_key),
+            )
+            if existing is not None:
+                mid = existing["id"]
+                self._conn.execute(
+                    "UPDATE user_memories SET mem_key = ?, mem_value = ?, source = ?, updated_at = ? WHERE id = ?",
+                    (clean_key, clean_val, source, ts, mid),
+                )
+            else:
+                mid = _new_id("mem")
+                self._conn.execute(
+                    """
+                    INSERT INTO user_memories(id, category, mem_key, mem_value, source, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (mid, cat, clean_key, clean_val, source, ts, ts),
+                )
+            self._conn.commit()
+            row = self._one("SELECT * FROM user_memories WHERE id = ?", (mid,))
+        return row or {}
+
+    def list_user_memories(self, category: str = "", limit: int = 60) -> list[dict[str, Any]]:
+        lim = max(1, min(200, int(limit)))
+        cat = (category or "").strip().lower()
+        if cat:
+            return self._rows(
+                "SELECT * FROM user_memories WHERE category = ? ORDER BY updated_at DESC LIMIT ?",
+                (cat, lim),
+            )
+        return self._rows("SELECT * FROM user_memories ORDER BY category ASC, updated_at DESC LIMIT ?", (lim,))
+
+    def delete_user_memory(self, mem_id_or_key: str) -> Optional[dict[str, Any]]:
+        q = (mem_id_or_key or "").strip()
+        if not q:
+            return None
+        with self._lock:
+            row = self._one(
+                "SELECT * FROM user_memories WHERE id = ? OR LOWER(mem_key) = LOWER(?) LIMIT 1",
+                (q, q),
+            )
+            if row is None:
+                return None
+            self._conn.execute("DELETE FROM user_memories WHERE id = ?", (row["id"],))
+            self._conn.commit()
+            return row
+
+    def format_long_term_memory_block(self, limit: int = 40) -> str:
+        rows = self.list_user_memories(limit=limit)
+        if not rows:
+            return ""
+        grouped: dict[str, list[str]] = {}
+        for r in rows:
+            cat = str(r.get("category") or "facts")
+            grouped.setdefault(cat, []).append(f"- {r['mem_key']}: {r['mem_value']}")
+        lines = ["<long_term_memory>"]
+        for cat in sorted(grouped):
+            lines.append(f"[{cat}]")
+            lines.extend(grouped[cat])
+        lines.append("</long_term_memory>")
+        return "\n".join(lines)
 
     def set_pref(self, key: str, value: Any) -> None:
         ts = _now_iso()
