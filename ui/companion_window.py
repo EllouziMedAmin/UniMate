@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import logging
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -222,6 +224,8 @@ QMenu::separator { height: 1px; background: rgba(255,255,255,14); margin: 4px 8p
 """
 
 
+log = logging.getLogger(__name__)
+
 _CONVERSATION_THEMES: tuple[str, ...] = ("General", "Career & CV", "Coursework", "Research", "Study Plan")
 
 _FILE_EXT_PAT = r"(?:pdf|docx|pptx|tex|html|htm|md|markdown|txt|csv|json|eml|py|ipynb)"
@@ -274,6 +278,27 @@ def _extract_existing_local_files(
 
 def _open_path_on_pc(path: Path) -> None:
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
+
+
+def _handle_chat_link(href: str) -> None:
+    """Open chat links safely: web links externally, local paths only when the file really exists."""
+    raw = urllib.parse.unquote(str(href or "").strip())
+    if not raw:
+        return
+    low = raw.lower()
+    if low.startswith(("http://", "https://", "mailto:")):
+        QDesktopServices.openUrl(QUrl(href))
+        return
+    if low.startswith("file:///"):
+        raw = urllib.parse.unquote(QUrl(href).toLocalFile())
+    try:
+        p = Path(raw)
+        if p.is_file() or p.is_dir():
+            _open_path_on_pc(p)
+        else:
+            log.info("Ignored chat link to a missing local file: %s", raw)
+    except OSError:
+        pass
 
 
 def _reveal_path_in_folder(path: Path) -> None:
@@ -1119,7 +1144,8 @@ class _CompanionDrawer(QWidget):
             # The streamed card becomes the final message (full text replaces the deltas).
             assert self._stream_label is not None
             self._stream_label.setTextFormat(Qt.RichText)
-            self._stream_label.setOpenExternalLinks(True)
+            self._stream_label.setOpenExternalLinks(False)
+            self._stream_label.linkActivated.connect(_handle_chat_link)
             self._stream_label.setTextInteractionFlags(Qt.TextBrowserInteraction)
             self._stream_label.setText(render_markdown_latex_html(text))
             card = self._end_stream()
@@ -1143,9 +1169,8 @@ class _CompanionDrawer(QWidget):
         else:
             body = QLabel(render_markdown_latex_html(text))
             body.setTextFormat(Qt.RichText)
-            body.setOpenExternalLinks(True)
-            body.setTextInteractionFlags(Qt.TextBrowserInteraction)
-        body.setWordWrap(True)
+            body.setOpenExternalLinks(False)
+            body.linkActivated.connect(_handle_chat_link)
         body.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         cl.addWidget(body)
 
@@ -2088,6 +2113,14 @@ class MascotWindow(QWidget):
         now = time.perf_counter()
         dt = now - self._last_tick
         self._last_tick = now
+        tts = getattr(self.runtime, "tts", None) if self.runtime is not None else None
+        if tts is not None and self.canvas.speaking:
+            try:
+                self.canvas.speech_level = float(tts.speech_level)
+            except Exception:
+                self.canvas.speech_level = 0.0
+        else:
+            self.canvas.speech_level = 0.0
         self.canvas.step(dt)
 
     # -- Bubble actions ------------------------------------------------------
@@ -2276,6 +2309,7 @@ class MascotWindow(QWidget):
             key = str(p.get("key", ""))
             self.drawer.set_tts_speaking(speaking, active_key=key)
             self.bubble.set_tts_speaking(speaking)
+            self.canvas.speaking = speaking
             self._reposition_companions()
 
         elif et == EventType.BUBBLE_NOTICE:

@@ -60,6 +60,9 @@ class MascotCanvas(QWidget):
         self.hovered: bool = False
         self.audio_level: float = 0.0
         self.simulate_audio: bool = True
+        self.speaking: bool = False
+        self.speech_level: float = 0.0
+        self._mouth_open: float = 0.0
 
         # Continuous animation state
         self._t: float = 0.0
@@ -185,6 +188,15 @@ class MascotCanvas(QWidget):
         gx, gy = self._desired_gaze()
         self._look_x = _lerp(self._look_x, gx, min(1.0, dt * 9.5))
         self._look_y = _lerp(self._look_y, gy, min(1.0, dt * 9.5))
+
+        # Lip-sync: smooth mouth opening toward live TTS loudness (fast attack, slower release)
+        if self.speaking and self.state not in (MascotState.LISTENING, MascotState.SLEEPING, MascotState.ERROR):
+            flutter = 0.82 + 0.18 * math.sin(self._t * 21.0)
+            target_open = _clamp((self.speech_level ** 0.7) * 1.25 * flutter, 0.0, 1.0)
+        else:
+            target_open = 0.0
+        rate = 26.0 if target_open > self._mouth_open else 11.0
+        self._mouth_open = _lerp(self._mouth_open, target_open, min(1.0, dt * rate))
 
         # Audio waveform bars (real audio_level or lively synthetic speech wave in demo mode)
         if self.state == MascotState.LISTENING:
@@ -697,6 +709,18 @@ class MascotCanvas(QWidget):
                 bc.setAlpha(int(145 + 110 * val))
                 p.setBrush(bc)
                 p.drawRoundedRect(QRectF(x0 + i * (bw + gap), my - bh * 0.5, bw, bh), bw * 0.5, bw * 0.5)
+            return
+
+        if self.speaking and self._mouth_open > 0.04 and self.state not in (
+            MascotState.SLEEPING, MascotState.ERROR, MascotState.NEEDS_APPROVAL
+        ):
+            # Talking mouth: rounded opening whose height follows the voice loudness
+            w = 4.6 + 1.2 * self._mouth_open
+            h = 1.2 + 6.4 * self._mouth_open
+            c.setAlpha(235)
+            p.setPen(Qt.NoPen)
+            p.setBrush(c)
+            p.drawRoundedRect(QRectF(mx - w, my - h * 0.5 + 0.6, w * 2.0, h), min(w, h * 0.5), min(w, h * 0.5))
             return
 
         if self.state == MascotState.HAPPY:

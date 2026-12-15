@@ -217,6 +217,9 @@ def build_subgraph_system_prompt(
             "(or write a `.html` file and pass `source_md_path`).\n"
             "  * For presentations: use `report_build_document(..., output_format='pptx')`.\n"
             "  * Always include the exact generated file path in your reply so UniMate displays Preview/Open buttons.\n"
+            "  * Loading a template (`get_template` / `get_cv_template`) does NOT create a document. A file exists ONLY after a compile/build "
+            "tool result returns its path; NEVER tell the student a file was created, and never write a file path, unless a tool result in this turn "
+            "returned that exact path. If compilation fails, fix and retry or explain the failure honestly.\n"
             "- Keep responses natural and direct: NEVER expose internal tool names, subgraph names, or internal critic labels."
         ),
         manifest,

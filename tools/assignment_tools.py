@@ -903,6 +903,11 @@ def build_assignment_tools(
                     "template": get_html_report_template(chosen),
                     "style": chosen,
                     "available_styles": list(HTML_REPORT_TEMPLATES.keys()),
+                    "next_step": (
+                        "This is ONLY a template, NOT a document. No file exists yet. Fill it with the full tailored "
+                        "content, then call report_build_document(source_content=<complete html>, output_format='pdf', "
+                        "output_name='<Name>.pdf') and only mention the file path that call returns."
+                    ),
                 },
             )
 

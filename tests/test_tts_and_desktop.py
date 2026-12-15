@@ -274,6 +274,65 @@ def test_tts_replay_cache_and_thinking_fillers() -> None:
         assert len(played_lengths) == 4
 
 
+def test_fillers_vary_and_mascot_mouth_follows_speech_level() -> None:
+    from core.tts import TTS_THINKING_FILLERS, tts_cache_key
+
+    with tempfile.TemporaryDirectory() as td:
+        cache_dir = Path(td) / "tts_cache"
+        played: list[str] = []
+        levels: list[float] = []
+
+        def _models():
+            class _M:
+                def generate_content_stream(self, *, model, contents, config):
+                    pcm = (np.ones(4800, dtype="<i2") * 6000).tobytes()
+                    part = SimpleNamespace(inline_data=SimpleNamespace(data=pcm, mime_type="audio/L16;codec=pcm;rate=24000"))
+                    yield SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))])
+            return _M()
+
+        def _play(samples, rate, _ev):
+            levels.append(tts.speech_level)
+
+        tts = GeminiTTSEngine(
+            api_key="test-key",
+            default_voice="Kore",
+            cache_dir=cache_dir,
+            client_factory=lambda _k: SimpleNamespace(models=_models()),
+            play_fn=_play,
+            on_playback_event=lambda speaking, kind, key: played.append(key) if speaking and kind == "filler" else None,
+        )
+        assert tts.ensure_filler_cache("Kore") == len(TTS_THINKING_FILLERS)
+
+        # Fillers never repeat back-to-back and more than one distinct phrase is used
+        for _ in range(8):
+            ev = threading.Event()
+            assert tts.play_thinking_filler_async("Kore", on_done=lambda _ok, e=ev: e.set()) is True
+            assert ev.wait(timeout=3.0)
+        assert all(a != b for a, b in zip(played, played[1:]))
+        assert len(set(played)) > 1
+
+        # Playback reports a real non-zero loudness for lip-sync, and silence when idle
+        assert any(lv > 0.05 for lv in levels)
+        assert tts.speech_level == 0.0
+
+    # Mascot mouth opens with speech level and closes afterwards
+    from PySide6.QtWidgets import QApplication
+    from ui.mascot_canvas import MascotCanvas
+
+    _app = QApplication.instance() or QApplication([])
+    canvas = MascotCanvas()
+    canvas.speaking = True
+    canvas.speech_level = 0.6
+    for _ in range(25):
+        canvas.step(0.02)
+    assert canvas._mouth_open > 0.25
+    canvas.speaking = False
+    canvas.speech_level = 0.0
+    for _ in range(60):
+        canvas.step(0.02)
+    assert canvas._mouth_open < 0.05
+
+
 def test_stop_tts_controls_slash_command_and_natural_fillers() -> None:
     from core.events import Event, EventType
     from core.graph_nodes import THINKING_FILLERS, _friendly_tool_status

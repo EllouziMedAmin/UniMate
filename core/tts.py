@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+import math
 import os
 import queue
+import random
 import re
 import sys
 import threading
@@ -216,7 +218,9 @@ class GeminiTTSEngine:
         self._speaking = False
         self._current_kind = ""
         self._current_key = ""
-        self._filler_idx = 0
+        self._last_filler_key = ""
+        self._level = 0.0
+        self._level_ts = 0.0
         self._warming_voices: set[str] = set()
         self._client: Any = None
         self._worker: Optional[threading.Thread] = None
@@ -225,6 +229,34 @@ class GeminiTTSEngine:
     def is_speaking(self) -> bool:
         with self._lock:
             return self._speaking
+
+    @property
+    def speech_level(self) -> float:
+        """Current speech loudness in 0..1 (RMS of the audio being played, decays quickly when silent)."""
+        with self._lock:
+            if not self._speaking:
+                return 0.0
+            age = time.monotonic() - self._level_ts
+            return float(self._level * math.exp(-age / 0.09)) if age < 0.6 else 0.0
+
+    def _note_level(self, samples: np.ndarray) -> None:
+        if len(samples) == 0:
+            return
+        rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float32))))
+        with self._lock:
+            self._level = min(1.0, rms * 5.0)
+            self._level_ts = time.monotonic()
+
+    def _write_blocks(self, stream: Any, chunk: np.ndarray, rate: int, stop_ev: threading.Event) -> bool:
+        """Write PCM to the output stream in ~60 ms blocks while tracking loudness for lip-sync."""
+        step = max(256, int(rate * 0.06))
+        for idx in range(0, len(chunk), step):
+            if stop_ev.is_set():
+                return False
+            block = chunk[idx : idx + step]
+            self._note_level(block)
+            stream.write(block.reshape(-1, 1))
+        return True
 
     @property
     def current_kind(self) -> str:
@@ -325,21 +357,18 @@ class GeminiTTSEngine:
             return False
 
         if self._play_fn is not None:
+            self._note_level(samples)
             self._play_fn(samples, rate, stop_ev)
             return not stop_ev.is_set()
 
         import sounddevice as sd  # type: ignore[import-untyped]
 
-        step = max(256, int(rate * 0.08))
         stream = sd.OutputStream(samplerate=rate, channels=1, dtype="float32")
         stream.start()
         try:
-            for idx in range(0, len(samples), step):
-                if stop_ev.is_set():
-                    stream.abort()
-                    return False
-                chunk = samples[idx : idx + step]
-                stream.write(chunk.reshape(-1, 1))
+            if not self._write_blocks(stream, samples, rate, stop_ev):
+                stream.abort()
+                return False
             if stop_ev.is_set():
                 stream.abort()
                 return False
@@ -480,6 +509,7 @@ class GeminiTTSEngine:
                 got_any = True
                 sample_rate = rate
                 collected.append(samples)
+                self._note_level(samples)
                 self._play_fn(samples, rate, stop_ev)
             ok = got_any and not stop_ev.is_set()
             if ok and use_cache and cache_key and collected:
@@ -542,10 +572,9 @@ class GeminiTTSEngine:
         stream.start()
         try:
             for c in prebuf:
-                if stop_ev.is_set():
+                if not self._write_blocks(stream, c, sample_rate, stop_ev):
                     stream.abort()
                     return False
-                stream.write(c.reshape(-1, 1))
             if not eof:
                 while not stop_ev.is_set():
                     try:
@@ -556,7 +585,8 @@ class GeminiTTSEngine:
                         break
                     chunk, _r = item
                     collected.append(chunk)
-                    stream.write(chunk.reshape(-1, 1))
+                    if not self._write_blocks(stream, chunk, sample_rate, stop_ev):
+                        break
             if stop_ev.is_set():
                 stream.abort()
                 return False
@@ -585,6 +615,8 @@ class GeminiTTSEngine:
                 # 1 = SVSFlagsAsync, 2 = SVSFPurgeBeforeSpeak
                 sp.Speak(text, 1 | 2)
                 while not sp.WaitUntilDone(50):
+                    # SAPI exposes no PCM, so drive the mascot mouth with a lively speech-like level.
+                    self._note_level(np.full(8, random.uniform(0.02, 0.2), dtype=np.float32))
                     if stop_ev.is_set():
                         sp.Speak("", 1 | 2)
                         return False
@@ -669,11 +701,14 @@ class GeminiTTSEngine:
             self.prewarm_fillers_async(chosen_voice)
             return False
 
+        # Random pick that never repeats the previous filler (the counter used to reset every app launch,
+        # so a fresh session always started with the first phrase).
         with self._lock:
-            idx = self._filler_idx % len(available)
-            self._filler_idx += 1
+            pool = [t for t in available if tts_cache_key(t, chosen_voice) != self._last_filler_key] or available
+            pick = random.choice(pool)
+            self._last_filler_key = tts_cache_key(pick, chosen_voice)
         return self.speak_async(
-            available[idx],
+            pick,
             voice=chosen_voice,
             on_done=on_done,
             use_cache=True,
