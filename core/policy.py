@@ -74,8 +74,9 @@ class PolicyEngine:
         with self._lock:
             if spec.name in self._overrides:
                 return self._overrides[spec.name]
-            if args is not None and spec.tier_resolver is not None:
-                return spec.tier_resolver(args)
+            resolver = spec.tier_resolver or spec.risk_tier_resolver
+            if resolver is not None and args is not None:
+                return resolver(args)
             return spec.risk_tier
 
     def execute_or_queue(
@@ -112,7 +113,7 @@ class PolicyEngine:
             )
 
         clean_args, err = spec.validate_and_clean(raw_args)
-        tier = self.effective_tier(spec, clean_args if not err else None)
+        tier = self.effective_tier(spec, clean_args if not err else (raw_args if isinstance(raw_args, dict) else None))
         if err:
             aid = self.memory.add_audit(
                 run_id=run_id,

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from core.memory import MemoryStore
+from core.retrieval import hybrid_search
 from core.tools import RiskTier, ToolResult, ToolSpec
 
 
@@ -90,14 +91,16 @@ def build_workspace_tools(memory: MemoryStore) -> list[ToolSpec]:
         query = args["query"]
         cc = args.get("course_code", "")
         limit = max(1, min(10, int(args.get("limit", 4))))
-        hits = memory.search_chunks(query, course_code=cc, limit=limit)
+        hits = hybrid_search(memory, query, course_code=cc, limit=limit)
         formatted = [
             {
-                "citation": f"[{h['course_code']} · {h['title']} · {h['locator']}]",
+                "citation": h.get("citation") or f"[{h['course_code']} · {h['title']} · {h['locator']}]",
                 "source_type": h["source_type"],
                 "source_id": h["source_id"],
                 "course_code": h["course_code"],
                 "locator": h["locator"],
+                "search_mode": h.get("search_mode", "fts5"),
+                "score": h.get("rrf_score", 0.0),
                 "content": h["content"][:1200],
             }
             for h in hits

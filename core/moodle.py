@@ -657,20 +657,25 @@ class MoodleService:
             return self._sync_course_materials_locked(client, cid, cc, download_files=download_files)
 
     def _index_cached_file(self, mat_row: dict[str, Any], path: Path) -> int:
+        from .retrieval import extract_pages_smart, index_source_with_embeddings
+
         try:
-            pages, _ = extract_document_pages(path, filename=mat_row["filename"])
+            pages, _ = extract_pages_smart(path, filename=mat_row["filename"])
         except Exception as exc:
-            log.debug("Could not extract text from %s: %s", mat_row["filename"], exc)
+            log.warning("Could not extract text from %s: %s", mat_row["filename"], exc)
             return 0
         if not pages:
             return 0
-        return self.memory.replace_source_chunks(
+        chunk_count, _embedded = index_source_with_embeddings(
+            self.memory,
             source_type="moodle_file",
             source_id=mat_row["id"],
             course_code=mat_row["course_code"],
             title=mat_row["filename"],
             pages=pages,
+            config=self.config,
         )
+        return chunk_count
 
     def _download_and_store_locked(
         self,

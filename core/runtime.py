@@ -9,7 +9,13 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
-from tools import build_assignment_tools, build_lecture_tools, build_moodle_tools, build_workspace_tools
+from tools import (
+    build_assignment_tools,
+    build_capture_tools,
+    build_lecture_tools,
+    build_moodle_tools,
+    build_workspace_tools,
+)
 
 from .agent import AgentRunResult
 from .config import UniMateConfig, load_config
@@ -20,9 +26,11 @@ from .graph_state import AssistMode
 from .hotkeys import GlobalHotkeyManager
 from .lecture import LectureSessionManager
 from .llm import LLMProvider, build_llm_provider
+from .mcp_client import MCPManager
 from .memory import MemoryStore
 from .moodle import MoodleService
 from .policy import ExecutionOutcome, PolicyEngine
+from .retrieval import hybrid_search_mode
 from .scheduler import LectureReminderScheduler
 from .speech import ParakeetEngine
 from .tools import RiskTier, ToolRegistry
@@ -49,6 +57,7 @@ class AgentRuntime:
         hotkeys: Optional[GlobalHotkeyManager] = None,
         checkpoint_db_path: Optional[Path | str] = None,
         supervisor: Optional[UniMateSupervisor] = None,
+        mcp_manager: Optional[MCPManager] = None,
     ) -> None:
         self.config = config
         self.memory = memory
@@ -61,6 +70,7 @@ class AgentRuntime:
         self.moodle = moodle
         self.scheduler = scheduler
         self.hotkeys = hotkeys
+        self.mcp_manager = mcp_manager
         self._sleeping = False
         self.hotkey_status: dict[str, bool] = {}
 
@@ -476,6 +486,14 @@ class AgentRuntime:
     def dismiss_lecture_prompt(self, event_id: str) -> None:
         self.scheduler.dismiss_event(event_id)
 
+    # -- Integrations status (Track D Settings -> Integrations Card) ---------
+    def get_integrations_status(self) -> dict[str, Any]:
+        return {
+            "hybrid_search_mode": hybrid_search_mode(self.memory),
+            "vec_enabled": bool(self.memory.vec_enabled),
+            "mcp_servers": self.mcp_manager.status_summary() if self.mcp_manager is not None else {},
+        }
+
     # -- Lifecycle -----------------------------------------------------------
     def start_background_services(self) -> None:
         self.scheduler.start()
@@ -490,6 +508,8 @@ class AgentRuntime:
         self._cancel_event.set()
         if self.hotkeys is not None:
             self.hotkeys.stop()
+        if self.mcp_manager is not None:
+            self.mcp_manager.close()
         self.scheduler.stop()
         self.lecture_mgr.shutdown()
         on_worker = threading.current_thread().name.startswith("unimate-agent")
@@ -520,17 +540,29 @@ def create_runtime(
     flashcards_dir = Path(cfg.data_dir) / "flashcards"
     lecture_mgr = LectureSessionManager(memory=memory, bus=bus, speech=speech, notes_dir=notes_dir)
 
+    llm = provider or build_llm_provider(
+        cfg,
+        on_switch=lambda fm, tm, reason, cd: log.info("[llm] fallback %s -> %s (%s, %ds)", fm, tm, reason, int(cd)),
+    )
+
     registry = ToolRegistry()
     registry.register_many(build_moodle_tools(memory, moodle))
     registry.register_many(build_workspace_tools(memory))
     registry.register_many(build_assignment_tools(memory, data_dir=cfg.data_dir, bus=bus))
     registry.register_many(build_lecture_tools(memory, lecture_mgr, flashcards_dir=flashcards_dir))
+    registry.register_many(build_capture_tools(memory, llm, config=cfg, moodle=moodle))
+
+    mcp_manager = MCPManager()
+    mcp_cfg_path = Path(cfg.data_dir) / "mcp_servers.json"
+    if mcp_cfg_path.is_file():
+        try:
+            mcp_manager.load_config(mcp_cfg_path)
+            mcp_manager.start()
+            registry.register_many(mcp_manager.build_tool_specs())
+        except Exception as exc:
+            log.warning("MCPManager initialization skipped: %s", exc)
 
     policy = PolicyEngine(memory, registry, bus, tier_overrides=overrides)
-    llm = provider or build_llm_provider(
-        cfg,
-        on_switch=lambda fm, tm, reason, cd: log.info("[llm] fallback %s -> %s (%s, %ds)", fm, tm, reason, int(cd)),
-    )
 
     rt_holder: dict[str, AgentRuntime] = {}
     scheduler = LectureReminderScheduler(
@@ -560,6 +592,7 @@ def create_runtime(
         scheduler=scheduler,
         hotkeys=hotkeys,
         checkpoint_db_path=checkpoint_db_path,
+        mcp_manager=mcp_manager,
     )
     rt_holder["rt"] = rt
     if enable_background_services:

@@ -34,6 +34,7 @@ ToolHandler = Callable[[dict[str, Any]], ToolResult]
 UndoHandler = Callable[[dict[str, Any]], str]
 PreviewBuilder = Callable[[dict[str, Any]], tuple[str, str, str]]
 TierResolver = Callable[[dict[str, Any]], RiskTier]
+RiskTierResolver = TierResolver
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ class ToolSpec:
     undo_handler: Optional[UndoHandler] = None
     preview_builder: Optional[PreviewBuilder] = None
     tier_resolver: Optional[TierResolver] = None
+    risk_tier_resolver: Optional[RiskTierResolver] = None
 
     def validate_and_clean(self, raw_args: Optional[dict[str, Any]]) -> tuple[dict[str, Any], Optional[str]]:
         if raw_args is None:
