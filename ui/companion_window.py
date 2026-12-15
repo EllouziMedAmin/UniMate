@@ -58,6 +58,7 @@ from core.voice_commands import find_gtcrn_model
 
 from .mascot_canvas import MascotCanvas
 from .qt_bridge import QtEventBridge
+from .rich_text import render_markdown_latex_html
 from .states import MascotState, THEMES, TOOL_BADGES
 from .assignments_panel import AssignmentsPage
 from .dashboard_panel import DashboardPage
@@ -689,7 +690,10 @@ class _CompanionDrawer(QWidget):
         if role != "user" and self._stream_card is not None and (not run_id or run_id == self._stream_run):
             # The streamed card becomes the final message (full text replaces the deltas).
             assert self._stream_label is not None
-            self._stream_label.setText(text)
+            self._stream_label.setTextFormat(Qt.RichText)
+            self._stream_label.setOpenExternalLinks(True)
+            self._stream_label.setTextInteractionFlags(Qt.TextBrowserInteraction)
+            self._stream_label.setText(render_markdown_latex_html(text))
             card = self._end_stream()
             self._attach_undo(card, undo_audits)
             QTimer.singleShot(10, self._scroll_chat_bottom)
@@ -704,9 +708,16 @@ class _CompanionDrawer(QWidget):
         cl.setContentsMargins(10, 7, 10, 7)
         cl.setSpacing(4)
 
-        body = QLabel(text)
+        if is_user:
+            body = QLabel(text)
+            body.setTextFormat(Qt.PlainText)
+            body.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        else:
+            body = QLabel(render_markdown_latex_html(text))
+            body.setTextFormat(Qt.RichText)
+            body.setOpenExternalLinks(True)
+            body.setTextInteractionFlags(Qt.TextBrowserInteraction)
         body.setWordWrap(True)
-        body.setTextInteractionFlags(Qt.TextSelectableByMouse)
         cl.addWidget(body)
 
         if not is_user:
