@@ -525,3 +525,117 @@ def test_latex_cv_template_compiles_with_tinytex_and_nonblocking_ui() -> None:
             win.close()
         finally:
             mem.close()
+
+
+def test_rich_html_report_templates_and_inline_html_autodetect() -> None:
+    import fitz  # type: ignore[import-untyped]
+    from core.docgen import get_latex_cv_template
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        mem = MemoryStore(tmp / "html_reports.db")
+        try:
+            bus = EventBus()
+            reg = ToolRegistry()
+            reg.register_many(build_assignment_tools(mem, data_dir=tmp, bus=bus))
+            pol = PolicyEngine(mem, reg, bus)
+
+            step_idx = 1
+            for style, expected_text in (
+                ("executive", "System Architecture"),
+                ("academic", "Analytical Findings"),
+            ):
+                r_tpl = pol.execute_or_queue(
+                    "report_build_document",
+                    {"get_template": style},
+                    run_id="r_html",
+                    step=step_idx,
+                )
+                step_idx += 1
+                assert r_tpl.status == "executed"
+                assert not r_tpl.undoable
+                tpl_data = r_tpl.llm_payload["data"]
+                assert tpl_data["style"] == style
+                assert tpl_data["available_styles"] == ["executive", "academic"]
+                html_str = tpl_data["template"]
+                assert "@page" in html_str and "<svg" in html_str
+
+                # One-step inline compilation WITHOUT source_md_path
+                r_pdf = pol.execute_or_queue(
+                    "report_build_document",
+                    {
+                        "source_content": html_str,
+                        "output_format": "pdf",
+                        "output_name": f"{style}_Report.pdf",
+                    },
+                    run_id="r_html",
+                    step=step_idx,
+                )
+                step_idx += 1
+                assert r_pdf.status == "executed", r_pdf.summary
+                pdf_path = Path(r_pdf.llm_payload["data"]["output_path"])
+                assert pdf_path.is_file() and pdf_path.read_bytes()[:5] == b"%PDF-"
+                if style == "executive":
+                    assert r_pdf.llm_payload["data"]["page_count"] >= 2
+                with fitz.open(str(pdf_path)) as doc:
+                    extracted = "\n".join(page.get_text("text") for page in doc)
+                assert expected_text in extracted
+                assert "<!DOCTYPE" not in extracted and "<style>" not in extracted
+
+            # HTML written under an accidental .md path must still render natively via Chromium
+            r_write = pol.execute_or_queue(
+                "workspace_file_op",
+                {
+                    "assign_id": "general",
+                    "course_code": "GEN",
+                    "op": "write",
+                    "rel_path": "accidental.md",
+                    "content": (
+                        "<!DOCTYPE html><html><head><style>@page{size:A4;margin:12mm;}"
+                        ".hero{background:#0f766e;color:#fff;padding:12px;}</style></head>"
+                        "<body><div class='hero'><h1>Rendered Banner</h1></div></body></html>"
+                    ),
+                },
+                run_id="r_html",
+                step=step_idx,
+            )
+            step_idx += 1
+            assert r_write.status == "executed"
+
+            r_acc = pol.execute_or_queue(
+                "report_build_document",
+                {
+                    "source_md_path": "accidental.md",
+                    "output_format": "pdf",
+                    "output_name": "Accidental_HTML.pdf",
+                },
+                run_id="r_html",
+                step=step_idx,
+            )
+            step_idx += 1
+            assert r_acc.status == "executed", r_acc.summary
+            acc_pdf = Path(r_acc.llm_payload["data"]["output_path"])
+            assert acc_pdf.is_file() and acc_pdf.read_bytes()[:5] == b"%PDF-"
+            with fitz.open(str(acc_pdf)) as doc:
+                acc_text = "\n".join(page.get_text("text") for page in doc)
+            assert "Rendered Banner" in acc_text
+            assert "<div" not in acc_text and "<style>" not in acc_text
+
+            # Inline LaTeX WITHOUT source_md_path must auto-detect .tex and compile via TinyTeX
+            if find_latex_binary("auto") is not None:
+                r_tex = pol.execute_or_queue(
+                    "report_build_document",
+                    {
+                        "source_content": get_latex_cv_template("classic"),
+                        "output_format": "pdf",
+                        "output_name": "Inline_Classic_CV.pdf",
+                    },
+                    run_id="r_html",
+                    step=step_idx,
+                )
+                assert r_tex.status == "executed", r_tex.summary
+                tex_pdf = Path(r_tex.llm_payload["data"]["output_path"])
+                assert tex_pdf.is_file() and tex_pdf.read_bytes()[:5] == b"%PDF-"
+                assert r_tex.llm_payload["data"]["page_count"] == 1
+        finally:
+            mem.close()

@@ -11,11 +11,13 @@ from pathlib import Path
 from typing import Any, Optional
 
 from core.docgen import (
+    HTML_REPORT_TEMPLATES,
     LATEX_CV_TEMPLATES,
     TINYTEX_VERIFIED_PACKAGES,
     build_pptx_deck,
     compile_html_to_pdf,
     compile_latex_to_pdf,
+    get_html_report_template,
     get_latex_cv_template,
 )
 from core.events import EventBus, EventType
@@ -35,6 +37,23 @@ from core.sandbox import (
 from core.tools import RiskTier, ToolResult, ToolSpec
 
 _MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
+
+
+def _detect_source_ext(content: str, output_format: str = "pdf") -> str:
+    """Detect whether inline/plain document text is JSON slides, full HTML, LaTeX, or Markdown."""
+    stripped = (content or "").lstrip()
+    head_lower = stripped[:4096].lower()
+    if output_format == "pptx" and stripped.startswith("{"):
+        return ".json"
+    if (
+        head_lower.startswith("<!doctype html")
+        or head_lower.startswith("<html")
+        or ("<style" in head_lower and "<body" in head_lower)
+    ):
+        return ".html"
+    if "\\documentclass" in stripped[:1500]:
+        return ".tex"
+    return ".md"
 
 _MAX_LOCAL_FILE_BYTES = 25 * 1024 * 1024
 
@@ -868,13 +887,31 @@ def build_assignment_tools(
         return f"Restored previous rubric for {undo['assign_id']}."
 
     # 4. report_build_document -----------------------------------------------
+    def _report_tier(args: dict[str, Any]) -> RiskTier:
+        if str(args.get("get_template") or "").strip():
+            return RiskTier.READ
+        return RiskTier.REVERSIBLE
+
     def _report_build_document(args: dict[str, Any]) -> ToolResult:
+        tmpl_style = str(args.get("get_template") or "").strip().lower()
+        if tmpl_style:
+            chosen = tmpl_style if tmpl_style in HTML_REPORT_TEMPLATES else "executive"
+            return ToolResult(
+                ok=True,
+                summary=f"Loaded verified A4 HTML report template ('{chosen}').",
+                data={
+                    "template": get_html_report_template(chosen),
+                    "style": chosen,
+                    "available_styles": list(HTML_REPORT_TEMPLATES.keys()),
+                },
+            )
+
         assign_id = str(args.get("assign_id") or "general").strip() or "general"
         course_code = (str(args.get("course_code") or "GEN").strip().upper()) or "GEN"
         source_md_path = str(args.get("source_md_path") or "").strip()
         source_content = args.get("source_content")
-        output_format = str(args["output_format"]).strip().lower()
-        output_name = str(args["output_name"]).strip()
+        output_format = str(args.get("output_format") or "").strip().lower()
+        output_name = str(args.get("output_name") or "").strip()
         thread_id = str(args.get("thread_id", "")).strip()
         theme = str(args.get("theme", "modern_dark")).strip().lower()
         landscape = bool(args.get("landscape", False))
@@ -882,6 +919,9 @@ def build_assignment_tools(
 
         if output_format not in {"pdf", "docx", "pptx"}:
             msg = f"Unsupported output_format '{output_format}'. Expected 'pdf', 'docx', or 'pptx'."
+            return ToolResult(ok=False, summary=msg, error=msg)
+        if not output_name:
+            msg = "Provide 'output_name' when compiling a document."
             return ToolResult(ok=False, summary=msg, error=msg)
 
         ws_dir = resolve_workspace_dir(base_data_dir, course_code, assign_id)
@@ -891,7 +931,7 @@ def build_assignment_tools(
 
         if source_content is not None and str(source_content).strip():
             # Allow one-step inline document generation without needing a prior write call.
-            default_ext = ".json" if (output_format == "pptx" and str(source_content).lstrip().startswith("{")) else ".md"
+            default_ext = _detect_source_ext(str(source_content), output_format)
             src_rel = source_md_path or f"{Path(output_name).stem or 'document'}{default_ext}"
             norm_src = src_rel.replace("\\", "/").lstrip("./")
             if norm_src.startswith("data/career/"):
@@ -989,17 +1029,45 @@ def build_assignment_tools(
                 engine_used = res.engine
                 page_count = res.page_count
             else:
-                md_text = src_path.read_text(encoding="utf-8", errors="replace")
-                html_str = _markdown_to_html(md_text, active_root)
-                base_href = active_root.resolve().as_uri().rstrip("/") + "/"
-                html_with_base = html_str.replace("<head>", f'<head><base href="{html.escape(base_href)}"/>', 1)
-                res = compile_html_to_pdf(html_with_base, out_path, is_file=False, landscape=landscape)
-                if res.ok:
+                raw_text = src_path.read_text(encoding="utf-8", errors="replace")
+                sniffed = _detect_source_ext(raw_text, output_format)
+                if sniffed == ".html":
+                    base_href = active_root.resolve().as_uri().rstrip("/") + "/"
+                    html_doc = (
+                        raw_text.replace("<head>", f'<head><base href="{html.escape(base_href)}"/>', 1)
+                        if "<head>" in raw_text
+                        else raw_text
+                    )
+                    res = compile_html_to_pdf(html_doc, out_path, is_file=False, landscape=landscape)
+                    if not res.ok:
+                        return ToolResult(ok=False, summary=res.error, error=res.error)
+                    engine_used = res.engine
+                    page_count = res.page_count
+                elif sniffed == ".tex":
+                    tex_tmp = src_path.with_name(f".{src_path.stem}_autodetect.tex")
+                    tex_tmp.write_text(raw_text, encoding="utf-8")
+                    try:
+                        res = compile_latex_to_pdf(tex_tmp, out_path, engine=latex_engine)
+                    finally:
+                        try:
+                            tex_tmp.unlink()
+                        except OSError:
+                            pass
+                    if not res.ok:
+                        return ToolResult(ok=False, summary=res.error, data={"log": res.log}, error=res.error)
                     engine_used = res.engine
                     page_count = res.page_count
                 else:
-                    _build_pdf_report(md_text, active_root, out_path)
-                    engine_used = "reportlab"
+                    html_str = _markdown_to_html(raw_text, active_root)
+                    base_href = active_root.resolve().as_uri().rstrip("/") + "/"
+                    html_with_base = html_str.replace("<head>", f'<head><base href="{html.escape(base_href)}"/>', 1)
+                    res = compile_html_to_pdf(html_with_base, out_path, is_file=False, landscape=landscape)
+                    if res.ok:
+                        engine_used = res.engine
+                        page_count = res.page_count
+                    else:
+                        _build_pdf_report(raw_text, active_root, out_path)
+                        engine_used = "reportlab"
         except Exception as exc:
             msg = f"Failed to build {output_format.upper()} deliverable: {exc}"
             return ToolResult(ok=False, summary=msg, error=msg)
@@ -1536,14 +1604,21 @@ def build_assignment_tools(
                 page_count = res.page_count
             elif ext in {".md", ".markdown", ".txt"}:
                 md_text = target.read_text(encoding="utf-8", errors="replace")
-                html_str = _markdown_to_html(md_text, career_dir, cv_style=True)
-                res = compile_html_to_pdf(html_str, out_file, is_file=False)
-                if res.ok:
+                if _detect_source_ext(md_text, "pdf") == ".html":
+                    res = compile_html_to_pdf(md_text, out_file, is_file=False)
+                    if not res.ok:
+                        return ToolResult(ok=False, summary=res.error, error=res.error)
                     engine_used = res.engine
                     page_count = res.page_count
                 else:
-                    _build_pdf_report(md_text, career_dir, out_file)
-                    engine_used = "reportlab"
+                    html_str = _markdown_to_html(md_text, career_dir, cv_style=True)
+                    res = compile_html_to_pdf(html_str, out_file, is_file=False)
+                    if res.ok:
+                        engine_used = res.engine
+                        page_count = res.page_count
+                    else:
+                        _build_pdf_report(md_text, career_dir, out_file)
+                        engine_used = "reportlab"
             else:
                 return ToolResult(
                     ok=False,
@@ -1688,23 +1763,33 @@ def build_assignment_tools(
         ToolSpec(
             name="report_build_document",
             description=(
-                "Compile a document source (.html, .tex, .md, or slide .json) from a workspace OR data/career/ "
-                "(or pass inline 'source_content') into .pdf, .docx, or .pptx. Prefer styled HTML->PDF for visual "
-                "reports/proposals/briefs, LaTeX (.tex) for CVs/academic papers, and JSON for .pptx decks."
+                "Load verified A4 HTML/CSS/SVG report templates (get_template='executive'|'academic') OR compile a "
+                "document source (.html, .tex, .md, or slide .json) from a workspace or data/career/ (or inline "
+                "'source_content') into .pdf, .docx, or .pptx. Prefer styled HTML->PDF (with @page, hero banner, "
+                "KPI cards, tables, callouts, and inline SVG charts/diagrams) for visual reports/briefs, LaTeX (.tex) "
+                "for CVs, and JSON for .pptx decks."
             ),
             parameters={
                 "type": "object",
                 "properties": {
+                    "get_template": {
+                        "type": "string",
+                        "enum": ["executive", "academic"],
+                        "description": (
+                            "Optional: load a verified A4 HTML/CSS/SVG report template ('executive' with hero banner, "
+                            "KPI cards, inline SVG charts/diagrams, badges, tables, callouts; or 'academic') instead of compiling."
+                        ),
+                    },
                     "assign_id": {"type": "string", "description": "Optional workspace identifier (default 'general')."},
                     "course_code": {"type": "string", "description": "Optional course code (default 'GEN')."},
                     "source_md_path": {"type": "string", "description": "Path to existing source file (.md, .tex, .html, or .json) in workspace or data/career/."},
-                    "source_content": {"type": "string", "description": "Optional inline Markdown/LaTeX/HTML/JSON content to write and compile immediately."},
+                    "source_content": {"type": "string", "description": "Optional inline HTML/Markdown/LaTeX/JSON content to write and compile immediately."},
                     "output_format": {
                         "type": "string",
                         "enum": ["pdf", "docx", "pptx"],
-                        "description": "Target deliverable format.",
+                        "description": "Target deliverable format (required when compiling).",
                     },
-                    "output_name": {"type": "string", "description": "Output filename (e.g. 'CV_Tailored.pdf')."},
+                    "output_name": {"type": "string", "description": "Output filename (e.g. 'Executive_Report.pdf'; required when compiling)."},
                     "theme": {
                         "type": "string",
                         "enum": ["modern_dark", "clean_light", "academic_navy"],
@@ -1718,9 +1803,10 @@ def build_assignment_tools(
                     },
                     "thread_id": {"type": "string", "description": "Optional thread_id."},
                 },
-                "required": ["output_format", "output_name"],
+                "required": [],
             },
             risk_tier=RiskTier.REVERSIBLE,
+            tier_resolver=_report_tier,
             badge_key="notes",
             handler=_report_build_document,
             undo_handler=_undo_report_build,
