@@ -1255,7 +1255,7 @@ class MemoryStore:
 
     # -- Chat History, Conversations & Long-Term Memory ----------------------
     _MEMORY_CATEGORIES = frozenset({
-        "profile", "education", "skills", "projects", "experience", "goals", "preferences", "facts",
+        "profile", "education", "skills", "projects", "experience", "goals", "preferences", "facts", "lesson",
     })
 
     def ensure_conversation(
@@ -1496,20 +1496,83 @@ class MemoryStore:
             self._conn.commit()
             return row
 
+    def record_agent_lesson(
+        self,
+        tool_name: str,
+        error_summary: str,
+        *,
+        max_lessons: int = 12,
+    ) -> Optional[dict[str, Any]]:
+        """Persist a concise, deduplicated lesson from an actionable tool fault so future turns avoid repeating it."""
+        tname = (tool_name or "").strip().lower()
+        clean_err = " ".join((error_summary or "").split()).strip()
+        if not tname or not clean_err:
+            return None
+        low = clean_err.lower()
+        # Skip transient network/quota/config noise; keep repeatable tool/formatting/parameter lessons.
+        if any(
+            tok in low
+            for tok in (
+                "not configured",
+                "timed out",
+                "timeout",
+                "rate limit",
+                "429",
+                "503",
+                "connectionerror",
+                "connection aborted",
+                "temporarily unavailable",
+            )
+        ):
+            return None
+
+        short_err = clean_err[:220]
+        sig = re.sub(r"[^a-z0-9]+", "_", low[:64]).strip("_")[:40] or "fault"
+        mem_key = f"{tname}:{sig}"
+        row = self.upsert_user_memory(
+            category="lesson",
+            key=mem_key,
+            value=f"When calling {tname}, avoid: {short_err}",
+            source="auto_reflect",
+        )
+        cap = max(1, int(max_lessons))
+        lessons = self.list_user_memories(category="lesson", limit=cap + 20)
+        if len(lessons) > cap:
+            with self._lock:
+                for stale in lessons[cap:]:
+                    self._conn.execute("DELETE FROM user_memories WHERE id = ?", (stale["id"],))
+                self._conn.commit()
+        return row
+
     def format_long_term_memory_block(self, limit: int = 40) -> str:
         rows = self.list_user_memories(limit=limit)
         if not rows:
             return ""
         grouped: dict[str, list[str]] = {}
+        lessons: list[str] = []
         for r in rows:
             cat = str(r.get("category") or "facts")
-            grouped.setdefault(cat, []).append(f"- {r['mem_key']}: {r['mem_value']}")
-        lines = ["<long_term_memory>"]
-        for cat in sorted(grouped):
-            lines.append(f"[{cat}]")
-            lines.extend(grouped[cat])
-        lines.append("</long_term_memory>")
-        return "\n".join(lines)
+            if cat == "lesson":
+                lessons.append(f"- {r['mem_value']}")
+            else:
+                grouped.setdefault(cat, []).append(f"- {r['mem_key']}: {r['mem_value']}")
+        blocks: list[str] = []
+        if grouped:
+            lines = ["<long_term_memory>"]
+            for cat in sorted(grouped):
+                lines.append(f"[{cat}]")
+                lines.extend(grouped[cat])
+            lines.append("</long_term_memory>")
+            blocks.append("\n".join(lines))
+        if lessons:
+            l_lines = [
+                "<learned_lessons>",
+                "Avoid repeating these past tool/formatting faults:",
+                *lessons[:12],
+                "</learned_lessons>",
+            ]
+            blocks.append("\n".join(l_lines))
+        return "\n\n".join(blocks)
 
     def set_pref(self, key: str, value: Any) -> None:
         ts = _now_iso()

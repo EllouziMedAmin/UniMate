@@ -447,6 +447,13 @@ def _make_tools_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[[
                 step=next_step,
                 thread_id=thread_id,
             )
+            if outcome.status == "error":
+                try:
+                    err_txt = str(outcome.summary or outcome.llm_payload.get("error") or "").strip()
+                    if err_txt and hasattr(ctx.memory, "record_agent_lesson"):
+                        ctx.memory.record_agent_lesson(tc_name, err_txt)
+                except Exception:
+                    pass
             last_exec = extract_last_exec_fields(tc_name, outcome, run_id=run_id)
             data = outcome.llm_payload.get("data")
             if isinstance(data, dict) and isinstance(data.get("rubric"), list):

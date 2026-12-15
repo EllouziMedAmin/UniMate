@@ -519,3 +519,67 @@ def test_compaction_16_turns_preserves_tool_pairs_and_workspace_manifest(tmp_pat
 
     sup.close()
     mem.close()
+
+
+def test_agent_records_and_replays_fault_lessons(tmp_path: Path) -> None:
+    mem = MemoryStore(tmp_path / "lessons.db")
+    try:
+        # 1. Transient/network noise is ignored
+        assert mem.record_agent_lesson("web_search", "429 rate limit exceeded") is None
+        assert mem.record_agent_lesson("web_search", "Request timed out after 12s") is None
+        assert mem.list_user_memories(category="lesson") == []
+
+        # 2. Actionable tool faults are recorded, deduplicated, and rendered under <learned_lessons>
+        r1 = mem.record_agent_lesson("career_workspace_op", "LaTeX Error: Unknown graphics extension: .jfif.")
+        r2 = mem.record_agent_lesson("career_workspace_op", "LaTeX Error: Unknown graphics extension: .jfif.")
+        assert r1 is not None and r2 is not None and r1["id"] == r2["id"]
+
+        mem.upsert_user_memory(category="profile", key="major", value="Data Science", source="user")
+        block = mem.format_long_term_memory_block()
+        assert "<long_term_memory>" in block and "Data Science" in block
+        assert "<learned_lessons>" in block and ".jfif" in block
+
+        # 3. Lesson list is capped at max_lessons
+        for i in range(6):
+            mem.record_agent_lesson("report_build_document", f"Syntax error variant {i}", max_lessons=3)
+        assert len(mem.list_user_memories(category="lesson")) == 3
+    finally:
+        mem.close()
+
+    # 4. Supervisor tools_node automatically records an actionable tool error into lessons
+    seen_sys_prompts: list[str] = []
+
+    def handler(call: dict[str, Any], _idx: int) -> LLMResponse:
+        seen_sys_prompts.append(call["system_prompt"])
+        last = call["messages"][-1]
+        if last.role == "user" and "first" in last.content.lower():
+            return LLMResponse(tool_calls=[ToolCall(id="bad_1", name="web_search", args={"query": "test"})])
+        return LLMResponse(text="Recovered cleanly.")
+
+    prov = _ScriptedGraphProvider(handler)
+    cfg, mem2, reg, bus, pol = _make_env(tmp_path / "sup_lesson", prov, with_all_tools=False)
+    reg.register(
+        ToolSpec(
+            name="web_search",
+            description="Always fails with an actionable format error.",
+            parameters={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+            risk_tier=RiskTier.READ,
+            badge_key="notes",
+            handler=lambda _a: ToolResult(ok=False, summary="Missing required YAML frontmatter.", error="bad_format"),
+        )
+    )
+    sup = UniMateSupervisor(config=cfg, memory=mem2, registry=reg, policy=pol, bus=bus, provider=prov)
+    try:
+        r_turn1 = sup.run_turn("Run first check", thread_id="t_l1")
+        assert r_turn1.status == "completed"
+        lessons = mem2.list_user_memories(category="lesson")
+        assert any("YAML frontmatter" in l["mem_value"] for l in lessons)
+
+        # Next turn automatically sees the learned lesson in its system prompt
+        r_turn2 = sup.run_turn("Second turn check", thread_id="t_l2")
+        assert r_turn2.status == "completed"
+        assert "<learned_lessons>" in seen_sys_prompts[-1]
+        assert "YAML frontmatter" in seen_sys_prompts[-1]
+    finally:
+        sup.close()
+        mem2.close()
