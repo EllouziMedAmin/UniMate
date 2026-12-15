@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import io
 import logging
+import queue
 import re
 import sys
 import threading
 import time
 import wave
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import numpy as np
 
@@ -19,10 +20,10 @@ from .llm import classify_llm_error
 log = logging.getLogger(__name__)
 
 GEMINI_TTS_MODELS: tuple[str, ...] = (
-    "gemini-2.5-flash-preview-tts",
-    "gemini-3.1-flash-tts-preview",
     "gemini-3.8-flash-lite-tts",
-    "gemini-2.5-pro-preview-tts",
+    "gemini-3.8-flash-tts",
+    "gemini-3.1-flash-tts-preview",
+    "gemini-2.5-flash-preview-tts",
 )
 
 GEMINI_TTS_VOICES: tuple[str, ...] = ("Kore", "Aoede", "Puck", "Charon", "Fenrir")
@@ -209,14 +210,7 @@ class GeminiTTSEngine:
             except Exception:
                 pass
 
-    def synthesize(self, text: str, *, voice: Optional[str] = None) -> tuple[np.ndarray, int, str]:
-        """Synthesize clean speech audio via Gemini TTS models; raises if no Gemini key or all fail."""
-        client = self._get_client()
-        if client is None:
-            raise RuntimeError("No GEMINI_API_KEY configured for Gemini TTS.")
-        chosen_voice = voice if voice in GEMINI_TTS_VOICES else self.default_voice
-        from google.genai import types  # type: ignore[import-untyped]
-
+    def _ordered_models(self) -> list[str]:
         now = time.monotonic()
         ordered: list[str] = []
         with self._lock:
@@ -225,22 +219,71 @@ class GeminiTTSEngine:
                     ordered.append(m)
             if not ordered:
                 ordered = sorted(self._models, key=lambda m: self._cooldowns.get(m, 0.0))
+        return ordered
+
+    def synthesize_stream(
+        self,
+        text: str,
+        *,
+        voice: Optional[str] = None,
+        stop_ev: Optional[threading.Event] = None,
+    ) -> Iterator[tuple[np.ndarray, int, str]]:
+        """Stream decoded float32 PCM chunks in real time from Gemini TTS with model failover."""
+        client = self._get_client()
+        if client is None:
+            raise RuntimeError("No GEMINI_API_KEY configured for Gemini TTS.")
+        chosen_voice = voice if voice in GEMINI_TTS_VOICES else self.default_voice
+        from google.genai import types  # type: ignore[import-untyped]
+
+        tts_cfg = types.GenerateContentConfig(
+            response_modalities=["AUDIO"],
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=chosen_voice)
+                )
+            ),
+        )
 
         last_exc: Optional[Exception] = None
-        for model in ordered:
+        for model in self._ordered_models():
+            yielded_any = False
+            carry = b""
             try:
-                resp = client.models.generate_content(
-                    model=model,
-                    contents=text,
-                    config=types.GenerateContentConfig(
-                        response_modalities=["AUDIO"],
-                        speech_config=types.SpeechConfig(
-                            voice_config=types.VoiceConfig(
-                                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=chosen_voice)
-                            )
-                        ),
-                    ),
-                )
+                if hasattr(client.models, "generate_content_stream"):
+                    stream = client.models.generate_content_stream(
+                        model=model,
+                        contents=text,
+                        config=tts_cfg,
+                    )
+                    for chunk in stream:
+                        if stop_ev is not None and stop_ev.is_set():
+                            return
+                        cands = getattr(chunk, "candidates", None) or []
+                        for cand in cands:
+                            parts = getattr(getattr(cand, "content", None), "parts", None) or []
+                            for part in parts:
+                                idata = getattr(part, "inline_data", None)
+                                raw = getattr(idata, "data", None) if idata is not None else None
+                                if not raw:
+                                    continue
+                                mime = str(getattr(idata, "mime_type", "") or "")
+                                if "wav" in mime.lower() or raw[:4] == b"RIFF":
+                                    samples, rate = decode_pcm_audio(raw, mime)
+                                else:
+                                    buf = carry + raw
+                                    usable = len(buf) - (len(buf) % 2)
+                                    carry = buf[usable:]
+                                    if usable <= 0:
+                                        continue
+                                    samples, rate = decode_pcm_audio(buf[:usable], mime)
+                                if len(samples) > 0:
+                                    yielded_any = True
+                                    yield samples, rate, model
+                    if yielded_any:
+                        return
+                    raise RuntimeError(f"Empty audio stream from {model}")
+
+                resp = client.models.generate_content(model=model, contents=text, config=tts_cfg)
                 cands = getattr(resp, "candidates", None) or []
                 for cand in cands:
                     parts = getattr(getattr(cand, "content", None), "parts", None) or []
@@ -251,10 +294,16 @@ class GeminiTTSEngine:
                             mime = str(getattr(idata, "mime_type", "") or "")
                             samples, rate = decode_pcm_audio(raw, mime)
                             if len(samples) > 0:
-                                return samples, rate, model
+                                yielded_any = True
+                                yield samples, rate, model
+                if yielded_any:
+                    return
                 raise RuntimeError(f"Empty audio response from {model}")
             except Exception as exc:
                 last_exc = exc
+                if yielded_any:
+                    log.warning("[tts] %s stream interrupted mid-audio: %s", model, exc)
+                    return
                 reason = classify_llm_error(exc)
                 cd = _COOLDOWN_BY_REASON.get(reason, 45.0)
                 with self._lock:
@@ -263,21 +312,109 @@ class GeminiTTSEngine:
 
         raise RuntimeError(f"All Gemini TTS models failed: {last_exc}")
 
-    def _play_samples(self, samples: np.ndarray, rate: int, stop_ev: threading.Event) -> None:
+    def synthesize(self, text: str, *, voice: Optional[str] = None) -> tuple[np.ndarray, int, str]:
+        """Synthesize full speech audio via Gemini TTS models; raises if no Gemini key or all fail."""
+        chunks: list[np.ndarray] = []
+        used_rate = 24000
+        used_model = ""
+        for samples, rate, model in self.synthesize_stream(text, voice=voice):
+            chunks.append(samples)
+            used_rate = rate
+            used_model = model
+        if not chunks:
+            raise RuntimeError("No audio synthesized from Gemini TTS.")
+        return np.concatenate(chunks), used_rate, used_model
+
+    def _play_stream(self, spoken: str, *, voice: Optional[str], stop_ev: threading.Event) -> bool:
         if self._play_fn is not None:
-            self._play_fn(samples, rate, stop_ev)
-            return
+            got_any = False
+            for samples, rate, _model in self.synthesize_stream(spoken, voice=voice, stop_ev=stop_ev):
+                if stop_ev.is_set():
+                    return False
+                got_any = True
+                self._play_fn(samples, rate, stop_ev)
+            return got_any and not stop_ev.is_set()
+
         import sounddevice as sd  # type: ignore[import-untyped]
 
-        sd.play(samples, samplerate=rate, blocking=False)
-        duration_s = len(samples) / float(max(1, rate))
-        deadline = time.monotonic() + duration_s + 0.15
-        while time.monotonic() < deadline:
+        q: queue.Queue[Any] = queue.Queue(maxsize=48)
+        err_box: list[Exception] = []
+        got_first = threading.Event()
+
+        def _producer() -> None:
+            try:
+                for samples, rate, _model in self.synthesize_stream(spoken, voice=voice, stop_ev=stop_ev):
+                    if stop_ev.is_set():
+                        break
+                    q.put((samples, rate))
+                    got_first.set()
+            except Exception as exc:
+                err_box.append(exc)
+            finally:
+                q.put(None)
+                got_first.set()
+
+        prod = threading.Thread(target=_producer, name="unimate-tts-net", daemon=True)
+        prod.start()
+        got_first.wait()
+
+        if err_box and q.empty():
+            raise err_box[0]
+
+        prebuf: list[np.ndarray] = []
+        prebuf_samples = 0
+        sample_rate = 24000
+        eof = False
+
+        while not stop_ev.is_set():
+            try:
+                item = q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if item is None:
+                eof = True
+                break
+            chunk, sample_rate = item
+            prebuf.append(chunk)
+            prebuf_samples += len(chunk)
+            if prebuf_samples >= int(sample_rate * 0.096):
+                break
+
+        if stop_ev.is_set():
+            return False
+        if not prebuf:
+            if err_box:
+                raise err_box[0]
+            return False
+
+        stream = sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32")
+        stream.start()
+        try:
+            for c in prebuf:
+                if stop_ev.is_set():
+                    stream.abort()
+                    return False
+                stream.write(c.reshape(-1, 1))
+            if not eof:
+                while not stop_ev.is_set():
+                    try:
+                        item = q.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        break
+                    chunk, _r = item
+                    stream.write(chunk.reshape(-1, 1))
             if stop_ev.is_set():
-                sd.stop()
-                return
-            time.sleep(0.04)
-        sd.stop()
+                stream.abort()
+                return False
+            return True
+        finally:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
 
     def _speak_sapi_fallback(self, text: str, stop_ev: threading.Event) -> bool:
         if self._sapi_fn is not None:
@@ -330,10 +467,7 @@ class GeminiTTSEngine:
                 if my_stop.is_set():
                     return
                 try:
-                    samples, rate, _model = self.synthesize(spoken, voice=voice)
-                    if not my_stop.is_set():
-                        self._play_samples(samples, rate, my_stop)
-                        ok = not my_stop.is_set()
+                    ok = self._play_stream(spoken, voice=voice, stop_ev=my_stop)
                 except Exception as exc:
                     if not my_stop.is_set():
                         log.info("Gemini TTS unavailable (%s); using local Windows SAPI fallback.", exc)

@@ -14,7 +14,7 @@ from core.events import EventBus
 from core.memory import MemoryStore
 from core.policy import PolicyEngine
 from core.tools import RiskTier, ToolRegistry
-from core.tts import GeminiTTSEngine, decode_pcm_audio, sanitize_text_for_speech
+from core.tts import GEMINI_TTS_MODELS, GeminiTTSEngine, decode_pcm_audio, sanitize_text_for_speech
 from tools.capture_tools import build_capture_tools
 
 
@@ -50,13 +50,14 @@ def test_gemini_tts_failover_barge_in_and_sapi_fallback() -> None:
 
         def generate_content(self, *, model, contents, config):
             attempted.append(model)
-            if self.fail_all or "2.5-flash" in model:
+            if self.fail_all or model == GEMINI_TTS_MODELS[0]:
                 raise RuntimeError("429 RESOURCE_EXHAUSTED")
             pcm = (np.ones(2400, dtype="<i2") * 1000).tobytes()
             part = SimpleNamespace(inline_data=SimpleNamespace(data=pcm, mime_type="audio/L16;codec=pcm;rate=24000"))
             return SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))])
 
     # 1. Failover from first model to second + playback
+    assert GEMINI_TTS_MODELS[0] == "gemini-3.8-flash-lite-tts"
     done_ev = threading.Event()
     tts = GeminiTTSEngine(
         api_key="test-key",
@@ -66,7 +67,7 @@ def test_gemini_tts_failover_barge_in_and_sapi_fallback() -> None:
     )
     assert tts.speak_async("**Hello** $x^2$", on_done=lambda _ok: done_ev.set()) is True
     assert done_ev.wait(timeout=3.0)
-    assert attempted[0] == "gemini-2.5-flash-preview-tts"
+    assert attempted[0] == GEMINI_TTS_MODELS[0]
     assert len(attempted) == 2
     assert played == [(2400, 24000)]
     assert sapi_calls == []
@@ -86,8 +87,66 @@ def test_gemini_tts_failover_barge_in_and_sapi_fallback() -> None:
     assert tts_sapi.is_speaking is False
 
 
-def test_paste_to_active_window_confirm_gate() -> None:
+def test_gemini_tts_realtime_streaming_chunks_and_odd_byte_carry() -> None:
+    # Split 6 int16 samples (12 bytes) across 3 odd/even chunks: 5 bytes, 4 bytes, 3 bytes
+    raw_pcm = (np.array([1000, -1000, 2000, -2000, 3000, -3000], dtype="<i2")).tobytes()
+    played_chunks: list[np.ndarray] = []
+
+    class _FakeStreamModels:
+        def generate_content_stream(self, *, model, contents, config):
+            if model == GEMINI_TTS_MODELS[0]:
+                raise RuntimeError("503 UNAVAILABLE")
+            for piece in (raw_pcm[:5], raw_pcm[5:9], raw_pcm[9:]):
+                part = SimpleNamespace(inline_data=SimpleNamespace(data=piece, mime_type="audio/L16;codec=pcm;rate=24000"))
+                yield SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))])
+
+    done_ev = threading.Event()
+    tts = GeminiTTSEngine(
+        api_key="test-key",
+        client_factory=lambda _k: SimpleNamespace(models=_FakeStreamModels()),
+        play_fn=lambda samples, rate, _ev: played_chunks.append(samples),
+    )
+    assert tts.speak_async("Streaming check.", on_done=lambda _ok: done_ev.set()) is True
+    assert done_ev.wait(timeout=3.0)
+    assert len(played_chunks) == 3
+    merged = np.concatenate(played_chunks)
+    expected = np.array([1000, -1000, 2000, -2000, 3000, -3000], dtype=np.float32) / 32768.0
+    assert np.allclose(merged, expected, atol=1e-5)
+
+    # Barge-in stop aborts mid-stream cleanly
+    got_first = threading.Event()
+    done_barge = threading.Event()
+
+    class _InfiniteStreamModels:
+        def generate_content_stream(self, *, model, contents, config):
+            for _ in range(50):
+                part = SimpleNamespace(inline_data=SimpleNamespace(data=raw_pcm, mime_type="audio/L16;codec=pcm;rate=24000"))
+                yield SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))])
+
+    barge_count = {"n": 0}
+
+    def _barge_play(samples, rate, stop_ev):
+        barge_count["n"] += 1
+        got_first.set()
+        stop_ev.wait(timeout=1.0)
+
+    tts2 = GeminiTTSEngine(
+        api_key="test-key",
+        client_factory=lambda _k: SimpleNamespace(models=_InfiniteStreamModels()),
+        play_fn=_barge_play,
+    )
+    tts2.speak_async("Long text.", on_done=lambda _ok: done_barge.set())
+    assert got_first.wait(timeout=2.0)
+    tts2.stop()
+    assert done_barge.wait(timeout=2.0)
+    assert barge_count["n"] == 1
+
+
+def test_paste_to_active_window_confirm_gate(monkeypatch) -> None:
     from core.llm import LLMProvider, LLMResponse
+    import tools.capture_tools as ct_mod
+
+    monkeypatch.setattr(ct_mod, "get_foreground_window_info", lambda: (0, "", False))
 
     class _Stub(LLMProvider):
         provider_id = "stub"
