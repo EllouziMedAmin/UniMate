@@ -116,6 +116,10 @@ class UniMateConfig:
     moodle_send_self_only: bool = True
     watch_enabled: bool = True
     watch_interval_min: int = 30
+    search_provider: str = "auto"
+    brightdata_api_key: str = ""
+    brightdata_serp_zone: str = ""
+    brightdata_unlocker_zone: str = ""
     tool_tier_overrides: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -216,5 +220,9 @@ def load_config(root_dir: Path | str | None = None, *, db_path: Path | str | Non
         moodle_send_self_only=_env_bool("UNIMATE_MOODLE_SEND_SELF_ONLY", True),
         watch_enabled=_env_bool("UNIMATE_WATCH_ENABLED", True),
         watch_interval_min=_env_int("UNIMATE_WATCH_INTERVAL_MIN", 30, low=5, high=720),
+        search_provider=(os.environ.get("UNIMATE_SEARCH_PROVIDER") or "auto").strip().lower(),
+        brightdata_api_key=(os.environ.get("BRIGHTDATA_API_KEY") or "").strip(),
+        brightdata_serp_zone=(os.environ.get("BRIGHTDATA_SERP_ZONE") or "").strip(),
+        brightdata_unlocker_zone=(os.environ.get("BRIGHTDATA_UNLOCKER_ZONE") or "").strip(),
         tool_tier_overrides=overrides,
     )

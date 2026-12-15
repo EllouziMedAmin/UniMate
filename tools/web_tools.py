@@ -1,9 +1,9 @@
-"""Live web search (DuckDuckGo) and SSRF-safe webpage reader tools."""
+"""Live multi-tier web search (Bright Data SERP / Gemini Grounding / DuckDuckGo) & SSRF-safe page reader."""
 
 from __future__ import annotations
 
-import ipaddress
 import logging
+import ipaddress
 import socket
 import urllib.parse
 from typing import Any, Callable, Optional
@@ -12,6 +12,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from core.tools import RiskTier, ToolResult, ToolSpec
+from core.web_search import WebSearchResponse, WebSearchRouter
 
 log = logging.getLogger(__name__)
 
@@ -58,32 +59,6 @@ def _validate_public_url(url: str) -> tuple[Optional[str], Optional[str]]:
     return raw, None
 
 
-def _default_ddgs_search(query: str, max_results: int, timelimit: Optional[str]) -> list[dict[str, Any]]:
-    ddgs_cls = None
-    try:
-        from ddgs import DDGS  # type: ignore[import-untyped]
-
-        ddgs_cls = DDGS
-    except ImportError:
-        from duckduckgo_search import DDGS  # type: ignore[import-untyped]
-
-        ddgs_cls = DDGS
-
-    kwargs: dict[str, Any] = {"max_results": max_results}
-    if timelimit:
-        kwargs["timelimit"] = timelimit
-    with ddgs_cls() as client:
-        rows = list(client.text(query, **kwargs) or [])
-    out: list[dict[str, Any]] = []
-    for r in rows[:max_results]:
-        out.append({
-            "title": str(r.get("title") or "").strip(),
-            "url": str(r.get("href") or r.get("link") or "").strip(),
-            "snippet": str(r.get("body") or r.get("snippet") or "").strip(),
-        })
-    return out
-
-
 def _extract_readable_html(html_text: str) -> tuple[str, str]:
     soup = BeautifulSoup(html_text, "html.parser")
     title = soup.title.string.strip() if soup.title and soup.title.string else ""
@@ -96,36 +71,58 @@ def _extract_readable_html(html_text: str) -> tuple[str, str]:
 def build_web_tools(
     *,
     search_fn: Optional[Callable[[str, int, Optional[str]], list[dict[str, Any]]]] = None,
+    config: Any = None,
+    search_router: Optional[WebSearchRouter] = None,
     allow_private_urls: bool = False,
 ) -> list[ToolSpec]:
     """Build live web search and SSRF-guarded webpage reader tools."""
-    run_search = search_fn or _default_ddgs_search
+    router = search_router if search_router is not None else WebSearchRouter.from_config(config)
+
+    def _run_search(query: str, max_results: int, timelimit: Optional[str], country: Optional[str]) -> WebSearchResponse:
+        if search_fn is not None:
+            rows = list(search_fn(query, max_results, timelimit) or [])
+            return WebSearchResponse(query=query, results=rows, backend="custom", queries_used=[query])
+        return router.search(query, max_results=max_results, timelimit=timelimit, country=country)
 
     def _web_search(args: dict[str, Any]) -> ToolResult:
         query = str(args.get("query") or "").strip()
         if not query:
             return ToolResult(ok=False, summary="Provide a non-empty search query.", error="empty_query")
-        max_results = max(1, min(10, int(args.get("max_results", 5))))
+        max_results = max(1, min(10, int(args.get("max_results", 8))))
         timelimit = str(args.get("timelimit") or "").strip().lower() or None
         if timelimit and timelimit not in {"d", "w", "m", "y"}:
             timelimit = None
+        country = str(args.get("country") or "").strip().lower() or None
+        if country and (len(country) != 2 or not country.isalpha()):
+            country = None
+
         try:
-            results = run_search(query, max_results, timelimit)
+            res = _run_search(query, max_results, timelimit, country)
         except Exception as exc:
             log.warning("web_search failed: %s", exc)
             return ToolResult(ok=False, summary=f"Web search failed: {exc}", error=str(exc))
 
-        if not results:
+        data: dict[str, Any] = {
+            "query": query,
+            "results": res.results,
+            "queries_used": res.queries_used or [query],
+        }
+        if res.summary:
+            data["grounded_summary"] = res.summary
+
+        if not res.results and not res.summary:
             return ToolResult(
                 ok=True,
                 summary=f"No web results found for '{query}'.",
-                data={"query": query, "results": []},
+                data=data,
             )
-        return ToolResult(
-            ok=True,
-            summary=f"Found {len(results)} web result(s) for '{query}'.",
-            data={"query": query, "results": results},
+        count = len(res.results)
+        summary = (
+            f"Found {count} web result(s) for '{query}'."
+            if count
+            else f"Retrieved grounded web answer for '{query}'."
         )
+        return ToolResult(ok=True, summary=summary, data=data)
 
     def _web_fetch_page(args: dict[str, Any]) -> ToolResult:
         raw_url = str(args.get("url") or "").strip()
@@ -140,6 +137,9 @@ def build_web_tools(
             if err or not clean_url:
                 return ToolResult(ok=False, summary=err or "Invalid URL.", error="blocked_url")
 
+        final_url = clean_url
+        ctype = ""
+        raw_body = ""
         try:
             resp = requests.get(
                 clean_url,
@@ -147,19 +147,30 @@ def build_web_tools(
                 headers={"User-Agent": _USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9"},
                 allow_redirects=True,
             )
-            resp.raise_for_status()
             if not allow_private_urls and resp.url:
                 _, redir_err = _validate_public_url(resp.url)
                 if redir_err:
                     return ToolResult(ok=False, summary=redir_err, error="blocked_redirect")
+
+            if resp.status_code in {401, 403, 429, 503} and not allow_private_urls:
+                unblocked = router.unblock_fetch(clean_url)
+                if unblocked is not None:
+                    ctype, raw_body = unblocked
+                    final_url = clean_url
+                else:
+                    resp.raise_for_status()
+            else:
+                resp.raise_for_status()
+                final_url = resp.url or clean_url
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                raw_body = resp.text
         except Exception as exc:
             return ToolResult(ok=False, summary=f"Failed to fetch webpage: {exc}", error=str(exc))
 
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-        if "html" in ctype or not ctype or "<html" in resp.text[:400].lower():
-            title, text = _extract_readable_html(resp.text)
+        if "html" in ctype or not ctype or "<html" in raw_body[:400].lower():
+            title, text = _extract_readable_html(raw_body)
         elif "text/" in ctype or "json" in ctype:
-            title, text = "", resp.text.strip()
+            title, text = "", raw_body.strip()
         else:
             return ToolResult(
                 ok=False,
@@ -171,9 +182,9 @@ def build_web_tools(
         clipped = text[:max_chars] + ("\n[...truncated...]" if truncated else "")
         return ToolResult(
             ok=True,
-            summary=f"Fetched '{title or resp.url}' ({len(clipped)} chars).",
+            summary=f"Fetched '{title or final_url}' ({len(clipped)} chars).",
             data={
-                "url": resp.url or clean_url,
+                "url": final_url,
                 "title": title,
                 "text": clipped,
                 "char_count": len(text),
@@ -185,18 +196,24 @@ def build_web_tools(
         ToolSpec(
             name="web_search",
             description=(
-                "Search the live web (internships, jobs, documentation, papers, public university info) "
-                "and return titles, URLs, and snippets."
+                "Search the live web with high-precision Google/Gemini-grounded search and automatic fallback. "
+                "Write specific queries including location, year, and company/role terms (e.g. 'data science "
+                "internship Malaysia 2026 apply'), then call web_fetch_page on promising URLs for exact "
+                "requirements, salaries, and deadlines."
             ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Web search query."},
-                    "max_results": {"type": "integer", "description": "Number of results (1-10, default 5)."},
+                    "query": {"type": "string", "description": "Specific web search query."},
+                    "max_results": {"type": "integer", "description": "Number of results (1-10, default 8)."},
                     "timelimit": {
                         "type": "string",
                         "enum": ["d", "w", "m", "y"],
                         "description": "Optional recency filter: d=day, w=week, m=month, y=year.",
+                    },
+                    "country": {
+                        "type": "string",
+                        "description": "Optional 2-letter ISO country code to localize results (e.g. 'my', 'sg', 'us').",
                     },
                 },
                 "required": ["query"],

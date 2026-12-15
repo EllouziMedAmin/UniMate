@@ -840,7 +840,7 @@ def create_runtime(
     registry.register_many(build_workspace_tools(memory))
     registry.register_many(build_assignment_tools(memory, data_dir=cfg.data_dir, bus=bus, provider=llm))
     registry.register_many(build_lecture_tools(memory, lecture_mgr, flashcards_dir=flashcards_dir))
-    registry.register_many(build_web_tools())
+    registry.register_many(build_web_tools(config=cfg))
     rt_holder: dict[str, AgentRuntime] = {}
     registry.register_many(
         build_capture_tools(
