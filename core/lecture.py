@@ -131,6 +131,8 @@ class LectureSessionManager:
         self._voice_stop_ev = threading.Event()
         self._voice_thread: Optional[threading.Thread] = None
         self._voice_frames: list[np.ndarray] = []
+        # Optional audio filter for voice commands (e.g. GTCRN denoise), set by the runtime.
+        self.voice_audio_filter: Optional[Callable[[np.ndarray], np.ndarray]] = None
 
     # -- Persisted audio & note-taker settings (Eloquent-style) --------------
     def get_settings(self) -> dict[str, Any]:
@@ -603,7 +605,7 @@ class LectureSessionManager:
 
         threading.Thread(target=_warm, name="unimate-stt-prewarm", daemon=True).start()
 
-    def start_voice_command(self, on_transcript: Callable[[str], None]) -> bool:
+    def start_voice_command(self, on_transcript: Callable[[str], None], *, note: str = "") -> bool:
         with self._lock:
             if self._voice_active:
                 return False
@@ -615,7 +617,7 @@ class LectureSessionManager:
             already_ready = self.speech.is_loaded
 
         status = "Listening..." if already_ready else "Loading voice..."
-        self.bus.publish(EventType.VOICE_STATE, active=True, ready=already_ready, status=status, transcript="")
+        self.bus.publish(EventType.VOICE_STATE, active=True, ready=already_ready, status=status, transcript="", note=note)
         self.bus.publish(EventType.STATE_CHANGED, state="listening" if already_ready else "thinking", tool="", reason=status)
         self._voice_thread = threading.Thread(
             target=self._voice_worker,
@@ -745,6 +747,11 @@ class LectureSessionManager:
             return
 
         self.bus.publish(EventType.STATE_CHANGED, state="thinking", tool="", reason="Transcribing...")
+        if self.voice_audio_filter is not None:
+            try:
+                audio = self.voice_audio_filter(audio)
+            except Exception as exc:
+                log.warning("Voice audio filter skipped: %s", exc)
         text = self.speech.transcribe(audio)
         self.bus.publish(EventType.VOICE_STATE, active=False, ready=False, status="", transcript=text)
         if text:

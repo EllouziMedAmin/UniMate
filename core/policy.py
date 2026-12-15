@@ -145,6 +145,43 @@ class PolicyEngine:
                 audit_id=aid,
             )
 
+        # Optional per-tool pre-check: refuse before running or showing an approval card.
+        if spec.precheck is not None:
+            try:
+                deny_reason = spec.precheck(clean_args)
+            except Exception as exc:
+                deny_reason = f"Pre-check failed: {exc}"
+            if deny_reason:
+                aid = self.memory.add_audit(
+                    run_id=run_id,
+                    tool_name=spec.name,
+                    risk_tier=tier.value,
+                    status="denied",
+                    args=clean_args,
+                    result={"ok": False, "error": deny_reason},
+                )
+                self.bus.publish(
+                    EventType.TOOL_FINISHED,
+                    run_id=run_id,
+                    step=step,
+                    tool=spec.name,
+                    badge=spec.badge_key,
+                    tier=tier.value,
+                    ok=False,
+                    summary=deny_reason,
+                    duration_ms=0,
+                    audit_id=aid,
+                    undoable=False,
+                )
+                return ExecutionOutcome(
+                    status="denied",
+                    tool_name=spec.name,
+                    risk_tier=tier,
+                    summary=deny_reason,
+                    llm_payload={"ok": False, "error": deny_reason},
+                    audit_id=aid,
+                )
+
         args_summary = self.registry.format_args_summary(clean_args)
         self.bus.publish(
             EventType.STATE_CHANGED,

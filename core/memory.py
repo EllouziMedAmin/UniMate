@@ -823,6 +823,42 @@ class MemoryStore:
             self._conn.commit()
             return cur.rowcount > 0
 
+    # Added for the proactive features (timetable / planner / watcher).
+    def calendar_events_between(self, start: str, end: str) -> list[dict[str, Any]]:
+        """Events whose start_at is in [start, end] ("YYYY-MM-DD HH:MM" strings), any source."""
+        return self._rows(
+            "SELECT * FROM calendar_events WHERE start_at >= ? AND start_at <= ? ORDER BY start_at ASC",
+            (start, end),
+        )
+
+    def put_calendar_event(
+        self,
+        *,
+        event_id: str,
+        title: str,
+        start_at: str,
+        end_at: str,
+        source: str,
+        course_code: str = "",
+        location: str = "",
+        notes: str = "",
+    ) -> None:
+        """Insert or replace an event with a caller-chosen id and source."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO calendar_events(id, title, course_code, start_at, end_at, location, notes, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (event_id, title.strip(), course_code.strip().upper(), start_at, end_at, location.strip(), notes.strip(), source, _now_iso()),
+            )
+            self._conn.commit()
+
+    def delete_calendar_events_by_source(self, source: str, *, from_start: str = "") -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM calendar_events WHERE source = ? AND start_at >= ?", (source, from_start)
+            )
+            self._conn.commit()
+            return cur.rowcount
+
     # -- Notes & FTS5 Chunk Search -------------------------------------------
     def save_note(self, *, course_code: str, title: str, content_md: str, tags: str = "") -> dict[str, Any]:
         nid = _new_id("note")

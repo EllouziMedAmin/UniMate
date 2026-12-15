@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from PySide6.QtCore import QPoint, QRectF, Qt, QTimer
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizeGrip,
     QSlider,
+    QSpinBox,
     QStackedWidget,
     QSystemTrayIcon,
     QToolButton,
@@ -39,10 +41,26 @@ from PySide6.QtWidgets import (
 from core.audio import AUDIO_SOURCES, list_input_devices, list_loopback_devices, loopback_available
 from core.events import Event, EventType
 from core.lecture import format_mmss
+from core.profile import (
+    ASSIST_MODES,
+    CITATION_STYLES,
+    MAJORS,
+    PREF_GRAB,
+    PREF_GTCRN,
+    get_assist_mode,
+    get_flag,
+    get_profile,
+    set_assist_mode,
+    set_flag,
+    update_profile,
+)
+from core.voice_commands import find_gtcrn_model
 
 from .mascot_canvas import MascotCanvas
 from .qt_bridge import QtEventBridge
 from .states import MascotState, THEMES, TOOL_BADGES
+from .assignments_panel import AssignmentsPage
+from .dashboard_panel import DashboardPage
 
 if TYPE_CHECKING:
     from core.runtime import AgentRuntime
@@ -389,7 +407,7 @@ class _SpeechBubble(QWidget):
 
 
 class _CompanionDrawer(QWidget):
-    """Minimal obsidian panel with just Chat and Settings."""
+    """Obsidian panel with the 4-tab Study Hub: Chat, Dashboard, Assignments, Settings (SPEC-04)."""
 
     def __init__(self, controller: "MascotWindow"):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
@@ -403,8 +421,11 @@ class _CompanionDrawer(QWidget):
         self._rec_course: str = ""
         self._syncing_audio_ui = False
 
-        self.resize(376, 468)
-        self.setMinimumSize(324, 360)
+        self.resize(408, 520)
+        self.setMinimumSize(352, 380)
+        self._stream_card: Optional[QFrame] = None
+        self._stream_label: Optional[QLabel] = None
+        self._stream_run = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 14, 18, 12)
@@ -420,13 +441,13 @@ class _CompanionDrawer(QWidget):
         top.addWidget(btn_close)
         root.addLayout(top)
 
-        # 2-tab switcher: Chat | Settings
+        # 4-tab switcher: Chat | Dashboard | Assignments | Settings
         tab_frame = QFrame(objectName="tabBar")
         tl = QHBoxLayout(tab_frame)
         tl.setContentsMargins(3, 3, 3, 3)
         tl.setSpacing(3)
         self.tabs: dict[str, QPushButton] = {}
-        for key, label in (("chat", "Chat"), ("settings", "Settings")):
+        for key, label in (("chat", "Chat"), ("dashboard", "Dashboard"), ("assignments", "Assignments"), ("settings", "Settings")):
             b = QPushButton(label, objectName="tabBtn")
             b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
@@ -461,6 +482,12 @@ class _CompanionDrawer(QWidget):
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_chat_page())
+        self.dashboard_page = DashboardPage(lambda: self.ctrl.runtime, on_start_work=self.start_work,
+                                            on_open_settings=lambda: self.select_tab("settings"))
+        self.stack.addWidget(self.dashboard_page)
+        self.assignments_page = AssignmentsPage(lambda: self.ctrl.runtime, on_start_work=self.start_work)
+        self.stack.addWidget(self.assignments_page)
+        self.today_page = self.dashboard_page  # old name, kept for callers
         self.stack.addWidget(self._build_settings_page())
         root.addWidget(self.stack, 1)
 
@@ -471,6 +498,7 @@ class _CompanionDrawer(QWidget):
         grip_row.addWidget(QSizeGrip(self), 0, Qt.AlignBottom | Qt.AlignRight)
         root.addLayout(grip_row)
 
+        self.load_assist_mode()
         self.select_tab("chat")
 
     # -- Live recording strip ------------------------------------------------
@@ -496,6 +524,21 @@ class _CompanionDrawer(QWidget):
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 2, 0, 0)
         lay.setSpacing(6)
+
+        # Assist mode toggle (persisted to preferences.assist_mode) + live step pill
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(5)
+        mode_row.addWidget(QLabel("Mode", objectName="muted"))
+        self.cmb_assist_mode = QComboBox()
+        self.cmb_assist_mode.setToolTip("How UniMate helps with assignments")
+        for key, label in ASSIST_MODES.items():
+            self.cmb_assist_mode.addItem(label, userData=key)
+        self.cmb_assist_mode.currentIndexChanged.connect(self._on_assist_mode_changed)
+        mode_row.addWidget(self.cmb_assist_mode, 1)
+        self.lbl_step = QLabel("", objectName="badgeRev")
+        self.lbl_step.hide()
+        mode_row.addWidget(self.lbl_step)
+        lay.addLayout(mode_row)
 
         self.chat_scroll = QScrollArea()
         self.chat_scroll.setWidgetResizable(True)
@@ -558,6 +601,54 @@ class _CompanionDrawer(QWidget):
         lay.addLayout(in_row)
         return page
 
+    def load_assist_mode(self):
+        rt = self.ctrl.runtime
+        mode = get_assist_mode(rt.memory) if rt is not None else "do_then_teach"
+        self.cmb_assist_mode.blockSignals(True)
+        self.cmb_assist_mode.setCurrentIndex(max(0, self.cmb_assist_mode.findData(mode)))
+        self.cmb_assist_mode.blockSignals(False)
+
+    def _on_assist_mode_changed(self, _idx: int):
+        rt = self.ctrl.runtime
+        if rt is not None:
+            set_assist_mode(rt.memory, str(self.cmb_assist_mode.currentData() or "do_then_teach"))
+
+    def set_step(self, label: str = "", iteration: Any = None):
+        """STEP_PROGRESS pill: e.g. "Checking Rubric... 2"."""
+        text = (label or "").strip()
+        if text and iteration not in (None, "", 0):
+            text = f"{text} {iteration}"
+        self.lbl_step.setText(text)
+        self.lbl_step.setVisible(bool(text))
+        if text:
+            self.set_activity(text)
+
+    def append_stream(self, run_id: str, text: str):
+        """TOKEN_DELTA: grow the active bot card instead of waiting for the full reply."""
+        if not text:
+            return
+        if self._stream_card is None or self._stream_run != run_id:
+            if not self._has_messages:
+                self._clear_chat_widgets()
+                self._has_messages = True
+            self._stream_card = QFrame(objectName="botMsg")
+            cl = QVBoxLayout(self._stream_card)
+            cl.setContentsMargins(10, 7, 10, 7)
+            self._stream_label = QLabel("")
+            self._stream_label.setWordWrap(True)
+            self._stream_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            cl.addWidget(self._stream_label)
+            self._stream_run = run_id
+            self.chat_layout.insertWidget(self.chat_layout.count() - 1, self._stream_card)
+        assert self._stream_label is not None
+        self._stream_label.setText(self._stream_label.text() + text)
+        QTimer.singleShot(10, self._scroll_chat_bottom)
+
+    def _end_stream(self) -> Optional[QFrame]:
+        card = self._stream_card
+        self._stream_card, self._stream_label, self._stream_run = None, None, ""
+        return card
+
     def set_voice_active(self, active: bool):
         self.btn_voice.setProperty("active", "true" if active else "false")
         self.btn_voice.style().unpolish(self.btn_voice)
@@ -589,7 +680,15 @@ class _CompanionDrawer(QWidget):
         hint.setContentsMargins(12, 48, 12, 12)
         self.chat_layout.insertWidget(0, hint)
 
-    def add_chat_message(self, role: str, text: str, undo_audits: Optional[list[str]] = None):
+    def add_chat_message(self, role: str, text: str, undo_audits: Optional[list[str]] = None, run_id: str = ""):
+        if role != "user" and self._stream_card is not None and (not run_id or run_id == self._stream_run):
+            # The streamed card becomes the final message (full text replaces the deltas).
+            assert self._stream_label is not None
+            self._stream_label.setText(text)
+            card = self._end_stream()
+            self._attach_undo(card, undo_audits)
+            QTimer.singleShot(10, self._scroll_chat_bottom)
+            return
         if not self._has_messages:
             self._clear_chat_widgets()
             self._has_messages = True
@@ -605,20 +704,38 @@ class _CompanionDrawer(QWidget):
         body.setTextInteractionFlags(Qt.TextSelectableByMouse)
         cl.addWidget(body)
 
-        audits = [a for a in (undo_audits or []) if a]
-        if not is_user and audits:
-            urow = QHBoxLayout()
-            urow.addStretch(1)
-            aid = audits[-1]
-            btn_u = QPushButton("Undo", objectName="smallBtn")
-            btn_u.setCursor(Qt.PointingHandCursor)
-            btn_u.clicked.connect(lambda _c=False, i=aid: self.ctrl.undo_action(i))
-            urow.addWidget(btn_u)
-            cl.addLayout(urow)
-            self._undo_buttons[aid] = btn_u
+        if not is_user:
+            self._attach_undo(card, undo_audits)
 
         self.chat_layout.insertWidget(self.chat_layout.count() - 1, card)
         QTimer.singleShot(10, self._scroll_chat_bottom)
+
+    def _attach_undo(self, card: Optional[QFrame], undo_audits: Optional[list[str]]):
+        audits = [a for a in (undo_audits or []) if a]
+        if card is None or not audits:
+            return
+        urow = QHBoxLayout()
+        urow.addStretch(1)
+        aid = audits[-1]
+        btn_u = QPushButton("Undo", objectName="smallBtn")
+        btn_u.setCursor(Qt.PointingHandCursor)
+        btn_u.clicked.connect(lambda _c=False, i=aid: self.ctrl.undo_action(i))
+        urow.addWidget(btn_u)
+        card.layout().addLayout(urow)
+        self._undo_buttons[aid] = btn_u
+
+    def start_work(self, a: dict[str, Any]):
+        """Dashboard / Assignments "Start Work": select it in Assignments and ask in Chat."""
+        aid = str(a.get("assign_id") or a.get("moodle_assign_id") or a.get("id") or "")
+        if aid:
+            self.assignments_page.select_assignment(aid)
+        if self._is_running:
+            self.set_activity("Busy - try again when the current answer is done.")
+            return
+        code = str(a.get("course_code", "")).split(" ")[0]
+        self.select_tab("chat")
+        self.ctrl.send_prompt(f"Let's start work on {code} \"{a.get('title', '')}\" (due {a.get('due_at', '')}). "
+                              "Read the brief and rubric first, then suggest a plan.")
 
     def mark_undone(self, audit_id: str):
         btn = self._undo_buttons.get(audit_id)
@@ -717,6 +834,51 @@ class _CompanionDrawer(QWidget):
         ml.addWidget(self.lbl_moodle_status)
         lay.addWidget(mc)
 
+        # Student profile (personalises planning, citations and study windows)
+        lay.addWidget(QLabel("STUDENT PROFILE", objectName="section"))
+        pc = QFrame(objectName="card")
+        pl = QVBoxLayout(pc)
+        pl.setContentsMargins(10, 9, 10, 9)
+        pl.setSpacing(6)
+
+        def prow(label: str, *widgets: QWidget):
+            h = QHBoxLayout()
+            h.setSpacing(4)
+            lb = QLabel(label, objectName="muted")
+            lb.setFixedWidth(86)
+            h.addWidget(lb)
+            for w in widgets:
+                w.setMinimumWidth(40)
+                h.addWidget(w, 1)
+            pl.addLayout(h)
+
+        self.cmb_major = QComboBox()
+        for m in MAJORS:
+            self.cmb_major.addItem(m or "Not set", userData=m)
+        self.cmb_citation = QComboBox()
+        for c in CITATION_STYLES:
+            self.cmb_citation.addItem(c, userData=c)
+        prow("Major", self.cmb_major)
+        prow("Citations", self.cmb_citation)
+        self.inp_study_start = QLineEdit(placeholderText="09:00")
+        self.inp_study_end = QLineEdit(placeholderText="19:00")
+        prow("Study hours", self.inp_study_start, self.inp_study_end)
+        self.spin_block = QSpinBox()
+        self.spin_block.setRange(30, 180)
+        self.spin_block.setSingleStep(15)
+        self.spin_block.setSuffix(" min")
+        self.spin_block.setStyleSheet("QSpinBox{color:#f4f4f5;background:rgba(255,255,255,10);border:1px solid rgba(255,255,255,20);border-radius:8px;padding:3px 6px;}")
+        prow("Study block", self.spin_block)
+        prof_row = QHBoxLayout()
+        btn_prof = QPushButton("Save profile", objectName="smallBtn")
+        btn_prof.setCursor(Qt.PointingHandCursor)
+        btn_prof.clicked.connect(self._save_profile)
+        prof_row.addWidget(btn_prof)
+        self.lbl_profile_status = QLabel("", objectName="muted")
+        prof_row.addWidget(self.lbl_profile_status, 1)
+        pl.addLayout(prof_row)
+        lay.addWidget(pc)
+
         # Audio
         lay.addWidget(QLabel("AUDIO", objectName="section"))
         ac = QFrame(objectName="card")
@@ -751,6 +913,32 @@ class _CompanionDrawer(QWidget):
         btn_ref.clicked.connect(self.refresh_audio_devices)
         al.addWidget(btn_ref, 0, Qt.AlignLeft)
         lay.addWidget(ac)
+
+        # Voice commands (Ctrl+Alt+U), CPU only
+        lay.addWidget(QLabel("VOICE COMMANDS", objectName="section"))
+        vc = QFrame(objectName="card")
+        vl = QVBoxLayout(vc)
+        vl.setContentsMargins(10, 9, 10, 9)
+        vl.setSpacing(6)
+        self.chk_voice_selection = QCheckBox("Include highlighted text from other apps")
+        self.chk_voice_selection.setToolTip("Select text anywhere, press Ctrl+Alt+U, and ask about it.")
+        self.chk_voice_selection.toggled.connect(lambda on: self._set_flag(PREF_GRAB, on))
+        self.chk_gtcrn_denoise = QCheckBox("Reduce background noise (GTCRN)")
+        self.chk_gtcrn_denoise.toggled.connect(lambda on: self._set_flag(PREF_GTCRN, on))
+        vl.addWidget(self.chk_voice_selection)
+        vl.addWidget(self.chk_gtcrn_denoise)
+        vl.addWidget(QLabel("Runs on your CPU. No audio leaves this computer.", objectName="muted"))
+        lay.addWidget(vc)
+
+        # Status of local services
+        lay.addWidget(QLabel("STATUS", objectName="section"))
+        sc = QFrame(objectName="card")
+        sl = QVBoxLayout(sc)
+        sl.setContentsMargins(10, 9, 10, 9)
+        self.lbl_hub_status = QLabel("", objectName="muted")
+        self.lbl_hub_status.setWordWrap(True)
+        sl.addWidget(self.lbl_hub_status)
+        lay.addWidget(sc)
 
         # Appearance
         lay.addWidget(QLabel("APPEARANCE", objectName="section"))
@@ -799,6 +987,60 @@ class _CompanionDrawer(QWidget):
         self.refresh_moodle_settings()
         self.refresh_audio_devices()
         return outer
+
+    def refresh_hub_settings(self):
+        """Load profile, voice flags and service status into Settings."""
+        rt = self.ctrl.runtime
+        gtcrn = find_gtcrn_model(Path(rt.config.root_dir)) if rt is not None else None
+        self.chk_gtcrn_denoise.setEnabled(gtcrn is not None)
+        self.chk_gtcrn_denoise.setToolTip("Uses gtcrn_simple.onnx" if gtcrn else
+                                          "Put gtcrn_simple.onnx in the models folder to enable this.")
+        if rt is None:
+            self.lbl_hub_status.setText("Not connected to the runtime.")
+            return
+        mem = rt.memory
+        prof = get_profile(mem)
+        for w, val in ((self.cmb_major, prof["major"]), (self.cmb_citation, prof["citation_style"])):
+            w.setCurrentIndex(max(0, w.findData(val)))
+        if not self.inp_study_start.hasFocus():
+            self.inp_study_start.setText(prof["study_window_start"])
+        if not self.inp_study_end.hasFocus():
+            self.inp_study_end.setText(prof["study_window_end"])
+        self.spin_block.setValue(int(prof["preferred_block_minutes"]))
+        for chk, key in ((self.chk_voice_selection, PREF_GRAB), (self.chk_gtcrn_denoise, PREF_GTCRN)):
+            chk.blockSignals(True)
+            chk.setChecked(get_flag(mem, key, True) and chk.isEnabled())
+            chk.blockSignals(False)
+        st = rt.get_moodle_status()
+        speech = "loaded" if rt.speech.is_loaded else "ready to load"
+        lines = [
+            f"AI model: {getattr(rt.provider, 'provider_id', '?')} · {getattr(rt.provider, 'model_name', '?')}",
+            f"Moodle: {'connected' if st.get('configured') else 'not connected'}",
+            f"Speech (Parakeet, CPU): {speech}",
+            f"Noise reduction: {'available' if gtcrn else 'model not found'}",
+            f"Moodle watcher: {'on' if getattr(rt, 'watcher', None) is not None and rt.watcher.enabled else 'off'}",
+            "Search: keyword (FTS5)",
+            f"Tools: {len(rt.registry.names())}",
+        ]
+        self.lbl_hub_status.setText("\n".join(lines))
+
+    def _save_profile(self):
+        rt = self.ctrl.runtime
+        if rt is None:
+            return
+        try:
+            update_profile(rt.memory, major=self.cmb_major.currentData() or "",
+                           citation_style=self.cmb_citation.currentData() or "APA",
+                           study_window_start=self.inp_study_start.text(), study_window_end=self.inp_study_end.text(),
+                           preferred_block_minutes=self.spin_block.value())
+            self.lbl_profile_status.setText("Saved.")
+        except (ValueError, TypeError) as exc:
+            self.lbl_profile_status.setText(f"Not saved: {exc}")
+
+    def _set_flag(self, key: str, on: bool):
+        rt = self.ctrl.runtime
+        if rt is not None:
+            set_flag(rt.memory, key, on)
 
     def refresh_moodle_settings(self):
         if self.ctrl.runtime is None:
@@ -880,8 +1122,17 @@ class _CompanionDrawer(QWidget):
             lecture_reminders=self.chk_reminders.isChecked(),
         )
 
+    TAB_INDEX = {"chat": 0, "dashboard": 1, "assignments": 2, "settings": 3}
+
     def select_tab(self, key: str):
-        self.stack.setCurrentIndex(0 if key == "chat" else 1)
+        key = "dashboard" if key == "today" else key
+        self.stack.setCurrentIndex(self.TAB_INDEX.get(key, 3))
+        if key == "dashboard":
+            self.dashboard_page.refresh()
+        elif key == "assignments":
+            self.assignments_page.refresh()
+        elif key == "settings":
+            self.refresh_hub_settings()
         for k, b in self.tabs.items():
             b.blockSignals(True)
             b.setChecked(k == key)
@@ -985,6 +1236,8 @@ class MascotWindow(QWidget):
         m.addAction("Talk (Ctrl+Alt+U)", self.toggle_voice_ask)
         m.addAction("Lecture notes (Ctrl+Alt+L)", self.toggle_listening)
         m.addAction("Settings", self.open_settings)
+        m.addAction("Dashboard", lambda: self._open_drawer_tab("dashboard"))
+        m.addAction("Check Moodle now", lambda: self.runtime and self.runtime.check_proactive_now_async())
         m.addSeparator()
         m.addAction("Quit", self.quit_app)
         self.tray.setContextMenu(m)
@@ -1003,7 +1256,9 @@ class MascotWindow(QWidget):
 
     # -- Bubble actions ------------------------------------------------------
     def _on_bubble_accept(self, kind: str, action_id: str, meta: dict[str, Any]):
-        if kind == "lecture_prompt" and self.runtime is not None:
+        if kind.startswith("proactive_") and self.runtime is not None:
+            self.runtime.proactive_accept_async(kind[len("proactive_"):], action_id)
+        elif kind == "lecture_prompt" and self.runtime is not None:
             self.runtime.accept_lecture_prompt(
                 action_id,
                 course_code=str(meta.get("course_code", "")),
@@ -1013,6 +1268,10 @@ class MascotWindow(QWidget):
             self.approve_action(action_id)
 
     def _on_bubble_reject(self, kind: str, action_id: str, _meta: dict[str, Any]):
+        if kind.startswith("proactive_"):
+            if self.runtime is not None:
+                self.runtime.proactive_reject(kind[len("proactive_"):], action_id)
+            return
         if kind == "lecture_prompt" and self.runtime is not None:
             self.runtime.dismiss_lecture_prompt(action_id)
         else:
@@ -1037,8 +1296,11 @@ class MascotWindow(QWidget):
             if active:
                 title = "Listening..." if ready else "Loading voice..."
                 body = "Just speak." if ready else "One moment."
-                self.drawer.set_activity(title)
-                if not self.drawer.isVisible():
+                note = str(p.get("note", "")).strip()
+                if note:
+                    body = f"{note} {body}"
+                self.drawer.set_activity(f"{title} {note}".strip())
+                if note or not self.drawer.isVisible():
                     self.show_bubble("", title, body, auto_hide_ms=0)
             else:
                 self.canvas.audio_level = 0.0
@@ -1148,7 +1410,29 @@ class MascotWindow(QWidget):
                 "assistant",
                 str(p.get("text", "")),
                 undo_audits=list(p.get("undoable_audits") or []),
+                run_id=str(p.get("run_id", "")),
             )
+
+        elif et == EventType.TOKEN_DELTA:
+            self.drawer.append_stream(str(p.get("run_id", "")), str(p.get("text", "")))
+
+        elif et == EventType.STEP_PROGRESS:
+            self.drawer.set_step(str(p.get("label") or p.get("node") or ""), p.get("iter"))
+            if not self.drawer.isVisible() and p.get("label"):
+                self.show_bubble("", str(p["label"]), "", auto_hide_ms=2200)
+
+        elif et == EventType.RUBRIC_UPDATED:
+            self.drawer.assignments_page.on_rubric_updated(str(p.get("assign_id", "")), list(p.get("rubric") or []))
+
+        elif et == EventType.ARTIFACT_UPDATED:
+            self.drawer.assignments_page.on_artifact_updated(
+                str(p.get("assign_id", "")), str(p.get("rel_path", "")), str(p.get("sha256", "")), str(p.get("status", "")))
+
+        elif et == EventType.POLICY_ADVISORY:
+            warning = str(p.get("warning", ""))
+            self.drawer.assignments_page.on_policy_advisory(str(p.get("assign_id", "")), warning)
+            if warning:
+                self.drawer.add_chat_message("assistant", f"Note on AI use: {warning}")
 
         elif et == EventType.BUBBLE_NOTICE:
             aid = str(p.get("approval_id", ""))
@@ -1164,11 +1448,39 @@ class MascotWindow(QWidget):
                 approve_label=str(p.get("approve_label", "Approve")),
             )
 
+        elif et == EventType.MEMORY_UPDATED:
+            current = self.drawer.stack.currentWidget() if self.drawer.isVisible() else None
+            if current is self.drawer.dashboard_page:
+                self.drawer.dashboard_page.refresh(rebuild_brief=True)
+                if p.get("status"):
+                    self.drawer.dashboard_page.set_status(str(p["status"]))
+            elif current is self.drawer.assignments_page:
+                self.drawer.assignments_page.refresh()
+
+        elif et == EventType.PROACTIVE_ALERT:
+            if self.drawer.isVisible() and self.drawer.stack.currentWidget() is self.drawer.today_page:
+                self.drawer.today_page.refresh()
+            tag, title, body = str(p.get("tag", "")), str(p.get("title", "")), str(p.get("body", ""))
+            kind = str(p.get("kind") or "info")
+            aid = str(p.get("action_id", "")) if kind in ("undo", "plan") else ""
+            labels = {"undo": ("Undo", "Keep"), "plan": ("Add plan", "Skip")}.get(kind, ("OK", "Close"))
+            self.show_bubble(
+                tag, title, body,
+                auto_hide_ms=0 if aid else (20000 if tag in ("TODAY", "WEEK") else 12000),
+                action_id=aid,
+                action_kind=f"proactive_{kind}",
+                approve_label=labels[0],
+                reject_label=labels[1],
+            )
+            if self.tray is not None and self.tray.supportsMessages():
+                self.tray.showMessage(f"{APP_NAME}: {title}", body, QSystemTrayIcon.Information, 10000)
+
         elif et == EventType.RUN_ERROR:
             self.drawer.add_chat_message("assistant", f"Error: {p.get('error', 'Something went wrong.')}")
 
         elif et == EventType.RUN_FINISHED:
             self.drawer.set_running(False)
+            self.drawer.set_step("")
             self._reload_approvals()
             if self.runtime is not None and self.runtime.lecture_mgr.is_recording:
                 self.canvas.set_state(MascotState.LISTENING, bounce=False)

@@ -175,14 +175,14 @@ def test_tool_schemas_and_gemini_compat() -> None:
         rt = create_runtime(_tmp_cfg(Path(td)), provider=_ScriptedStubProvider([]))
         try:
             reg = rt.registry
-            assert len(reg.names()) == 27, f"Expected 27 tools, got {len(reg.names())}: {reg.names()}"
-            assert len(reg.openai_tools()) == 27
+            assert len(reg.names()) == 49, f"Expected 49 tools, got {len(reg.names())}: {reg.names()}"
+            assert len(reg.openai_tools()) == 49
 
             decls = [
                 types.FunctionDeclaration(name=s.name, description=s.description, parameters_json_schema=s.parameters)
                 for s in reg.list_specs()
             ]
-            assert len(decls) == 27
+            assert len(decls) == 49
 
             sub_spec = reg.get("moodle_submit_draft")
             assert sub_spec is not None
@@ -310,7 +310,13 @@ def test_qt_minimal_ui_lifecycle(preview_out: Path | None = None) -> None:
         for w in (win, win.dock, win.bubble, win.drawer):
             w.setAttribute(Qt.WA_DontShowOnScreen, True)
 
-        assert list(win.drawer.tabs.keys()) == ["chat", "settings"]
+        assert list(win.drawer.tabs.keys()) == ["chat", "dashboard", "assignments", "settings"]
+        win.drawer.select_tab("dashboard")  # renders the Dashboard from the real (empty) runtime
+        assert win.drawer.stack.currentWidget() is win.drawer.dashboard_page
+        win.drawer.select_tab("assignments")
+        assert win.drawer.stack.currentWidget() is win.drawer.assignments_page
+        win.drawer.select_tab("settings")
+        assert win.drawer.stack.currentIndex() == 3
 
         if preview_out is not None:
             win.drawer.show()

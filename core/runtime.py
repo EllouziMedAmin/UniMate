@@ -13,7 +13,10 @@ from tools import (
     build_assignment_tools,
     build_capture_tools,
     build_lecture_tools,
+    build_moodle_messaging_tools,
+    build_moodle_study_tools,
     build_moodle_tools,
+    build_proactive_tools,
     build_workspace_tools,
 )
 
@@ -30,10 +33,14 @@ from .mcp_client import MCPManager
 from .memory import MemoryStore
 from .moodle import MoodleService
 from .policy import ExecutionOutcome, PolicyEngine
+from .profile import PREF_GRAB, PREF_GTCRN, get_flag
 from .retrieval import hybrid_search_mode
 from .scheduler import LectureReminderScheduler
 from .speech import ParakeetEngine
+from . import planner
 from .tools import RiskTier, ToolRegistry
+from .voice_commands import EloquentCpuPipeline, capture_selection_detail, format_voice_prompt
+from .watcher import ProactiveWatcher
 
 log = logging.getLogger(__name__)
 
@@ -58,8 +65,10 @@ class AgentRuntime:
         checkpoint_db_path: Optional[Path | str] = None,
         supervisor: Optional[UniMateSupervisor] = None,
         mcp_manager: Optional[MCPManager] = None,
+        watcher: Optional[ProactiveWatcher] = None,
     ) -> None:
         self.config = config
+        self.watcher = watcher
         self.memory = memory
         self.registry = registry
         self.bus = bus
@@ -73,6 +82,10 @@ class AgentRuntime:
         self.mcp_manager = mcp_manager
         self._sleeping = False
         self.hotkey_status: dict[str, bool] = {}
+        # CPU-only voice commands: optional GTCRN denoise before Parakeet (SPEC-04)
+        self.voice = EloquentCpuPipeline(speech, root_dir=Path(config.root_dir),
+                                         enabled=lambda: get_flag(memory, PREF_GTCRN, True))
+        lecture_mgr.voice_audio_filter = self.voice.denoise
 
         if supervisor is not None:
             self.supervisor = supervisor
@@ -465,7 +478,27 @@ class AgentRuntime:
             return
         if self._sleeping:
             self._sleeping = False
-        started = self.lecture_mgr.start_voice_command(on_transcript=lambda txt: self.submit_prompt(txt))
+        grab: dict[str, str] = {"text": ""}
+        grab_thread: Optional[threading.Thread] = None
+        if get_flag(self.memory, PREF_GRAB, True):
+            # Grab the highlighted text in parallel so the mic starts at once ("" if nothing selected).
+            def _grab() -> None:
+                text, _reason, _title = capture_selection_detail()
+                grab["text"] = text
+                if text and self.lecture_mgr.is_voice_active:
+                    self.bus.publish(EventType.VOICE_STATE, active=True, ready=self.speech.is_loaded, status="",
+                                     transcript="", note=f"Using the text you selected ({len(text)} characters).")
+
+            grab_thread = threading.Thread(target=_grab, name="unimate-grab-selection", daemon=True)
+
+        def _on_transcript(txt: str) -> None:
+            if grab_thread is not None:
+                grab_thread.join(timeout=3.0)
+            self.submit_prompt(format_voice_prompt(txt, grab["text"]))
+
+        started = self.lecture_mgr.start_voice_command(on_transcript=_on_transcript)
+        if started and grab_thread is not None:
+            grab_thread.start()
         if not started and self.lecture_mgr.is_recording:
             self.bus.publish(
                 EventType.BUBBLE_NOTICE,
@@ -494,9 +527,96 @@ class AgentRuntime:
             "mcp_servers": self.mcp_manager.status_summary() if self.mcp_manager is not None else {},
         }
 
+    # -- Proactive watcher -----------------------------------------------------
+    def check_proactive_now_async(self) -> None:
+        """Run one watcher check now (e.g. from the menu) without blocking the UI."""
+        if self.watcher is None:
+            return
+
+        def _go() -> None:
+            try:
+                s = self.watcher.check_once()
+            except Exception as exc:
+                self.bus.publish(EventType.MEMORY_UPDATED, table="calendar", status=f"Moodle check failed: {str(exc)[:140]}")
+                self.bus.publish(EventType.BUBBLE_NOTICE, tag="MOODLE", title="Check failed", body=str(exc)[:160])
+                return
+            if s.get("skipped"):
+                body = str(s["skipped"])
+            else:
+                body = (f"{s['new_announcements']} new announcement(s), {s['events_added']} update(s), "
+                        f"{s['new_materials']} new file(s), {s['needs_review']} to check.")
+            self.bus.publish(EventType.MEMORY_UPDATED, table="calendar", status=f"Moodle checked: {body}")
+            self.bus.publish(EventType.BUBBLE_NOTICE, tag="MOODLE", title="Moodle checked", body=body)
+
+        threading.Thread(target=_go, name="unimate-watch-now", daemon=True).start()
+
+    def proactive_accept_async(self, kind: str, action_id: str) -> None:
+        """Left button of a proactive bubble: "Undo" for auto-added items, "Add plan" for plan suggestions."""
+        if self.watcher is None:
+            return
+
+        def _go() -> None:
+            if kind == "plan":
+                ok, msg = planner.accept_pending(self.memory, action_id)
+                title = "Plan added" if ok else "Plan"
+            else:
+                ok, msg = self.watcher.undo(action_id)
+                title = "Undone" if ok else "Undo"
+            self.bus.publish(EventType.MEMORY_UPDATED, table="calendar", status=msg)
+            self.bus.publish(EventType.BUBBLE_NOTICE, tag="", title=title, body=msg)
+
+        threading.Thread(target=_go, name="unimate-proactive-accept", daemon=True).start()
+
+    def proactive_reject(self, kind: str, action_id: str) -> None:
+        """Right button: "Keep" (nothing to do) or "Skip" a plan (don't auto-plan those deadlines again)."""
+        if kind == "plan":
+            planner.decline_pending(self.memory, action_id)
+
+    def plan_now_async(self) -> None:
+        """"Plan study" button: propose blocks for all upcoming deadlines (even previously skipped ones)."""
+
+        def _go() -> None:
+            props = planner.propose(self.memory, include_declined=True)
+            if props:
+                planner.new_pending(self.memory, props)
+                msg = f"{len(props)} study block(s) suggested. Review them at the top."
+            else:
+                msg = "Nothing to plan: no open deadlines in the next 14 days, or they are already covered."
+            self.bus.publish(EventType.MEMORY_UPDATED, table="calendar", status=msg)
+
+        threading.Thread(target=_go, name="unimate-plan-now", daemon=True).start()
+
+    def import_timetable_async(self, path: str) -> None:
+        """Import an .ics file or a timetable screenshot (Gemini) and merge it into the timetable."""
+
+        def _go() -> None:
+            from pathlib import Path as _P
+
+            from .timetable import Timetable, parse_ics, parse_image
+            p = _P(path)
+            try:
+                if p.suffix.lower() == ".ics":
+                    slots = parse_ics(p.read_text(encoding="utf-8", errors="replace"))
+                else:
+                    slots = parse_image(p, api_key=self.config.key_for_provider("gemini"))
+                if slots:
+                    Timetable(self.memory).add(slots)
+                msg = f"Imported {len(slots)} weekly class(es) from {p.name}." if slots else f"No weekly classes found in {p.name}."
+            except Exception as exc:
+                msg = f"Import failed: {str(exc)[:160]}"
+            self.bus.publish(EventType.MEMORY_UPDATED, table="calendar", status=msg)
+
+        threading.Thread(target=_go, name="unimate-tt-import", daemon=True).start()
+
+    def show_today_async(self) -> None:
+        if self.watcher is not None:
+            threading.Thread(target=self.watcher.publish_brief, name="unimate-today", daemon=True).start()
+
     # -- Lifecycle -----------------------------------------------------------
     def start_background_services(self) -> None:
         self.scheduler.start()
+        if self.watcher is not None:
+            self.watcher.start()
         if self.hotkeys is not None:
             self.hotkey_status = self.hotkeys.start()
         self.lecture_mgr.prewarm_speech_async()
@@ -511,6 +631,8 @@ class AgentRuntime:
         if self.mcp_manager is not None:
             self.mcp_manager.close()
         self.scheduler.stop()
+        if self.watcher is not None:
+            self.watcher.stop()
         self.lecture_mgr.shutdown()
         on_worker = threading.current_thread().name.startswith("unimate-agent")
         self._pool.shutdown(wait=not on_worker, cancel_futures=True)
@@ -547,6 +669,9 @@ def create_runtime(
 
     registry = ToolRegistry()
     registry.register_many(build_moodle_tools(memory, moodle))
+    registry.register_many(build_moodle_messaging_tools(moodle, send_self_only=cfg.moodle_send_self_only))
+    registry.register_many(build_moodle_study_tools(moodle))
+    registry.register_many(build_proactive_tools(memory, gemini_api_key=cfg.key_for_provider("gemini")))
     registry.register_many(build_workspace_tools(memory))
     registry.register_many(build_assignment_tools(memory, data_dir=cfg.data_dir, bus=bus))
     registry.register_many(build_lecture_tools(memory, lecture_mgr, flashcards_dir=flashcards_dir))
@@ -593,6 +718,14 @@ def create_runtime(
         hotkeys=hotkeys,
         checkpoint_db_path=checkpoint_db_path,
         mcp_manager=mcp_manager,
+        watcher=ProactiveWatcher(
+            memory=memory,
+            moodle=moodle,
+            provider=llm,
+            bus=bus,
+            interval_s=cfg.watch_interval_min * 60,
+            enabled=cfg.watch_enabled,
+        ),
     )
     rt_holder["rt"] = rt
     if enable_background_services:
