@@ -88,7 +88,7 @@ def build_web_tools(
         query = str(args.get("query") or "").strip()
         if not query:
             return ToolResult(ok=False, summary="Provide a non-empty search query.", error="empty_query")
-        max_results = max(1, min(10, int(args.get("max_results", 8))))
+        max_results = max(1, min(20, int(args.get("max_results", 10))))
         timelimit = str(args.get("timelimit") or "").strip().lower() or None
         if timelimit and timelimit not in {"d", "w", "m", "y"}:
             timelimit = None
@@ -197,15 +197,16 @@ def build_web_tools(
             name="web_search",
             description=(
                 "Search the live web with high-precision Google/Gemini-grounded search and automatic fallback. "
-                "Write specific queries including location, year, and company/role terms (e.g. 'data science "
-                "internship Malaysia 2026 apply'), then call web_fetch_page on promising URLs for exact "
-                "requirements, salaries, and deadlines."
+                "Write specific queries including location, year, and company/role/site terms (e.g. 'data science "
+                "internship Malaysia 2026 site:my.jobstreet.com'). For large lists (e.g. 15-20+ openings), run "
+                "multiple distinct queries across different job boards/angles, then call web_fetch_page on "
+                "promising URLs for exact requirements, salaries, and deadlines."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Specific web search query."},
-                    "max_results": {"type": "integer", "description": "Number of results (1-10, default 8)."},
+                    "max_results": {"type": "integer", "description": "Number of results (1-20, default 10)."},
                     "timelimit": {
                         "type": "string",
                         "enum": ["d", "w", "m", "y"],

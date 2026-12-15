@@ -16,8 +16,8 @@ from .memory import MemoryStore
 RouteName = Literal["course", "assignment", "lecture"]
 AssistMode = Literal["do_then_teach", "socratic", "direct"]
 
-DEFAULT_RECURSION_LIMIT = 28
-DEFAULT_MAX_TOOL_STEPS = 8
+DEFAULT_RECURSION_LIMIT = 44
+DEFAULT_MAX_TOOL_STEPS = 14
 DEFAULT_MAX_CRITIQUE_ITERS = 2
 
 SUBGRAPH_TOOLS: dict[RouteName, tuple[str, ...]] = {

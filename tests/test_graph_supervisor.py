@@ -404,7 +404,7 @@ def test_recursion_limit_and_max_tool_steps_guards(tmp_path: Path) -> None:
         recursion_limit=DEFAULT_RECURSION_LIMIT,
     )
     assert res_rec.status == "max_steps"
-    assert "recursion limit (28)" in res_rec.reply.lower()
+    assert f"recursion limit ({DEFAULT_RECURSION_LIMIT})" in res_rec.reply.lower()
     assert "notes/Draft.md" in res_rec.artifacts
     close_graph_checkpointer(graph2)
     mem.close()

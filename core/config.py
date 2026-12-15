@@ -13,7 +13,7 @@ except ImportError:  # pragma: no cover - optional fallback
 
 
 DEFAULT_MODELS: dict[str, str] = {
-    "gemini": "gemini-3.1-flash-lite-preview",
+    "gemini": "gemini-3-flash-preview",
     "openai": "gpt-4o-mini",
     "groq": "llama-3.3-70b-versatile",
     "openrouter": "google/gemini-2.5-flash",
@@ -22,14 +22,15 @@ DEFAULT_MODELS: dict[str, str] = {
 
 PROVIDER_MODEL_CHAINS: dict[str, tuple[str, ...]] = {
     "gemini": (
-        "gemini-3.1-flash-lite-preview",
-        "gemini-3.1-flash-lite",
-        "gemini-3.5-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash",
         "gemini-3.6-flash",
         "gemini-3.5-flash",
         "gemini-3.7-flash",
         "gemini-3.8-flash",
-        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite",
     ),
     "groq": (
         "llama-3.3-70b-versatile",
@@ -95,11 +96,11 @@ class UniMateConfig:
     model: str = ""
     api_key: str = ""
     base_url: str = ""
-    max_steps: int = 6
+    max_steps: int = 14
     socratic_default: bool = True
     confirm_calendar: bool = False
     temperature: float = 0.2
-    request_timeout_s: float = 18.0
+    request_timeout_s: float = 45.0
     auto_fallback: bool = True
     fallback_models: tuple[str, ...] = ()
     models_dir: str = ""
@@ -198,11 +199,11 @@ def load_config(root_dir: Path | str | None = None, *, db_path: Path | str | Non
         provider=(os.environ.get("UNIMATE_PROVIDER") or "auto").strip().lower(),
         model=(os.environ.get("UNIMATE_MODEL") or "").strip(),
         base_url=(os.environ.get("UNIMATE_BASE_URL") or "").strip(),
-        max_steps=_env_int("UNIMATE_MAX_STEPS", 6, low=1, high=12),
+        max_steps=_env_int("UNIMATE_MAX_STEPS", 14, low=1, high=24),
         socratic_default=_env_bool("UNIMATE_SOCRATIC_DEFAULT", True),
         confirm_calendar=confirm_cal,
         temperature=_env_float("UNIMATE_TEMPERATURE", 0.2, low=0.0, high=1.5),
-        request_timeout_s=_env_float("UNIMATE_TIMEOUT_S", 18.0, low=3.0, high=120.0),
+        request_timeout_s=_env_float("UNIMATE_TIMEOUT_S", 45.0, low=3.0, high=120.0),
         auto_fallback=_env_bool("UNIMATE_AUTO_FALLBACK", True),
         fallback_models=tuple(
             m.strip() for m in (os.environ.get("UNIMATE_FALLBACK_MODELS") or "").split(",") if m.strip()

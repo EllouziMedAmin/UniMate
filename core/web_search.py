@@ -17,11 +17,12 @@ from bs4 import BeautifulSoup
 log = logging.getLogger(__name__)
 
 DEFAULT_SEARCH_GEMINI_MODELS: tuple[str, ...] = (
-    "gemini-3.1-flash-lite-preview",
-    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
     "gemini-3.5-flash",
     "gemini-3.6-flash",
-    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-3.5-flash-lite",
 )
 
 _COUNTRY_TO_DDGS_REGION: dict[str, str] = {
@@ -565,7 +566,7 @@ class WebSearchRouter:
         clean_query = (query or "").strip()
         if not clean_query:
             return WebSearchResponse(query="", results=[], backend="none")
-        n = max(1, min(10, int(max_results)))
+        n = max(1, min(20, int(max_results)))
         tl = (timelimit or "").strip().lower() or None
         if tl not in {"d", "w", "m", "y"}:
             tl = None
