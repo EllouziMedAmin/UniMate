@@ -588,6 +588,10 @@ class _CompanionDrawer(QWidget):
         self.input_box = QLineEdit()
         self.input_box.setPlaceholderText("Ask anything...")
         self.input_box.returnPressed.connect(self._submit_input)
+        self.btn_snip = QPushButton("✂", objectName="voiceBtn")
+        self.btn_snip.setToolTip("Capture screen snip")
+        self.btn_snip.setCursor(Qt.PointingHandCursor)
+        self.btn_snip.clicked.connect(self._on_snip_clicked)
         self.btn_voice = QPushButton("◉", objectName="voiceBtn")
         self.btn_voice.setToolTip("Talk (Ctrl+Alt+U)")
         self.btn_voice.setCursor(Qt.PointingHandCursor)
@@ -596,6 +600,7 @@ class _CompanionDrawer(QWidget):
         self.btn_send.setCursor(Qt.PointingHandCursor)
         self.btn_send.clicked.connect(self._on_send_or_stop)
         in_row.addWidget(self.input_box, 1)
+        in_row.addWidget(self.btn_snip)
         in_row.addWidget(self.btn_voice)
         in_row.addWidget(self.btn_send)
         lay.addLayout(in_row)
@@ -783,6 +788,39 @@ class _CompanionDrawer(QWidget):
             self.ctrl.cancel_run()
         else:
             self._submit_input()
+
+    def _on_snip_clicked(self):
+        if self._is_running:
+            return
+        from ui.snip_overlay import SnipOverlay
+
+        rt = self.ctrl.runtime
+        data_dir = Path(rt.config.data_dir) if rt is not None else Path("data")
+        snips_dir = data_dir / "snips"
+        was_visible = self.isVisible()
+        if was_visible:
+            self.hide()
+
+        def _restore() -> None:
+            if was_visible:
+                self.show()
+                self.raise_()
+                self.activateWindow()
+
+        def _on_snipped(img_path: str) -> None:
+            _restore()
+            typed = self.input_box.text().strip()
+            self.input_box.clear()
+            question = typed or "Explain what is shown in this screen snip."
+            self.ctrl.send_prompt(
+                f"{question}\n\nAnalyze this screen snip using screen_snip_analyze: {img_path}"
+            )
+
+        overlay = SnipOverlay(snips_dir)
+        self._active_snip = overlay
+        overlay.snipped.connect(_on_snipped)
+        overlay.cancelled.connect(_restore)
+        QTimer.singleShot(180, overlay.start)
 
     # -- Settings page -------------------------------------------------------
     def _build_settings_page(self) -> QWidget:
@@ -1013,14 +1051,14 @@ class _CompanionDrawer(QWidget):
             chk.blockSignals(False)
         st = rt.get_moodle_status()
         speech = "loaded" if rt.speech.is_loaded else "ready to load"
+        integ = rt.get_integrations_status() if hasattr(rt, "get_integrations_status") else {}
+        search_label = "hybrid (FTS5 + vector)" if integ.get("vec_enabled") else "keyword (FTS5)"
         lines = [
-            f"AI model: {getattr(rt.provider, 'provider_id', '?')} · {getattr(rt.provider, 'model_name', '?')}",
             f"Moodle: {'connected' if st.get('configured') else 'not connected'}",
             f"Speech (Parakeet, CPU): {speech}",
             f"Noise reduction: {'available' if gtcrn else 'model not found'}",
             f"Moodle watcher: {'on' if getattr(rt, 'watcher', None) is not None and rt.watcher.enabled else 'off'}",
-            "Search: keyword (FTS5)",
-            f"Tools: {len(rt.registry.names())}",
+            f"Search: {search_label}",
         ]
         self.lbl_hub_status.setText("\n".join(lines))
 

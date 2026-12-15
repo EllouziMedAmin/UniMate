@@ -83,6 +83,11 @@ def test_tabs_and_empty_state() -> None:
             assert "Select or ask UniMate to start an assignment" in _texts(d.assignments_page)
             d.select_tab("today")  # old key still works
             assert d.stack.currentWidget() is d.dashboard_page
+            assert hasattr(d, "btn_snip")
+            d.select_tab("settings")
+            settings_txt = _texts(d.stack.currentWidget())
+            assert "AI model:" not in settings_txt
+            assert "Tools:" not in settings_txt
             win.close()
         finally:
             mem.close()
@@ -138,7 +143,7 @@ def test_assignments_tab_reads_rubric_and_live_events() -> None:
             with mem._lock, mem._conn:
                 mem._conn.execute("INSERT INTO submissions(id, course_code, assignment_title, filename, rubric_json, created_at) "
                                   "VALUES (?,?,?,?,?,?)", (dl["id"], "SWE402", "Project report", "report.pdf", json.dumps(rubric), "2026-12-12"))
-                mem._conn.execute("CREATE TABLE workspace_artifacts (id TEXT, thread_id TEXT, assign_id TEXT, course_code TEXT, rel_path TEXT, "
+                mem._conn.execute("CREATE TABLE IF NOT EXISTS workspace_artifacts (id TEXT, thread_id TEXT, assign_id TEXT, course_code TEXT, rel_path TEXT, "
                                   "abs_path TEXT, sha256 TEXT, produced_by TEXT, status TEXT, updated_at TEXT)")
                 mem._conn.execute("INSERT INTO workspace_artifacts VALUES ('a1','','%s','SWE402','src/main.py','/x','abcdef1234','agent','draft','2026-12-12')" % dl["id"])
             win, sent = _window(mem, Path(td))

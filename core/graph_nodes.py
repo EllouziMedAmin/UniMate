@@ -6,7 +6,7 @@ import json
 import re
 import uuid
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, Optional
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
@@ -19,7 +19,6 @@ from .assignment_nodes import (
     build_policy_scanner_node,
     build_rubric_critic_node,
     build_socratic_debrief_node,
-    detect_assist_mode_override,
     should_run_socratic_debrief,
 )
 from .graph_common import (
@@ -48,48 +47,83 @@ from .graph_state import (
 from .memory import MemoryStore
 from .policy_guard import build_confirm_interrupt_payload
 
-_LECTURE_KEYWORDS = (
-    "lecture", "recording", "record ", "start notes", "stop notes", "save note",
-    "save a note", "take note", "take a note", "note on", "notes", "transcript",
-    "bookmark", "flashcard", "flashcards", "anki", "parakeet", "audio",
-    "lecture_start", "lecture_stop", "lecture_status", "lecture_bookmark",
-    "lecture_list", "lecture_get_transcript", "flashcards_save",
-    "notes_save", "notes_list",
-)
-_ASSIGNMENT_KEYWORDS = (
-    "assignment", "homework", "hw", "rubric", "submit", "submission", "draft",
-    "upload", "sandbox", "execute", "run code", "deliverable", "report", "essay",
-    "policy", "forbidden", "document_read_pages", "moodle_submit_draft",
-    "moodle_get_assignment_details", "deadline_upsert", "socratic", "quiz me",
-    "syntax", "debug", "code", "script",
-)
-_COURSE_KEYWORDS = (
-    "course", "courses", "moodle", "deadline", "deadlines", "due", "announcement",
-    "announcements", "grade", "grades", "calendar", "schedule", "study block",
-    "free slot", "slides", "material", "materials", "syllabus", "sync",
-    "moodle_status", "moodle_sync", "moodle_list_courses", "moodle_list_deadlines",
-    "calendar_list_events", "calendar_find_free_slots", "calendar_create_study_block",
+_ROUTER_SYSTEM_PROMPT = (
+    "You are UniMate's supervisor router. Choose the best subgraph for the student's request and check whether "
+    "they requested a temporary tutoring mode override for THIS turn only.\n"
+    "Respond ONLY with valid JSON matching:\n"
+    '{"route": "course" | "assignment" | "lecture", '
+    '"assist_mode_override": "" | "socratic" | "direct", '
+    '"override_reason": ""}\n'
+    "Subgraphs:\n"
+    '- "course": Moodle sync, courses, grades, announcements, messages/forums, calendar/timetable, study planning, general Q&A, email/screen-snip.\n'
+    '- "assignment": homework/lab/project briefs, rubrics, coding/sandbox execution, reports, style calibration, draft submission.\n'
+    '- "lecture": live lecture recording, transcripts, bookmarks, lecture notes, Anki flashcards.\n'
+    "Mode override rules:\n"
+    '- "socratic": only if the student explicitly asks for quiz-only, hints-only, or not to write code/answers.\n'
+    '- "direct": only if the student explicitly asks to skip explanation/debrief/quiz or direct syntax fix only.\n'
+    '- "": otherwise.'
 )
 
 
-def classify_route(user_text: str, state: Mapping[str, Any]) -> RouteName:
-    """Classify a student turn into `course`, `assignment`, or `lecture`."""
-    low = (user_text or "").lower()
-    lec_score = sum(1 for kw in _LECTURE_KEYWORDS if kw in low)
-    asn_score = sum(1 for kw in _ASSIGNMENT_KEYWORDS if kw in low)
-    crs_score = sum(1 for kw in _COURSE_KEYWORDS if kw in low)
+def _parse_router_json(raw: str) -> Optional[dict[str, Any]]:
+    txt = (raw or "").strip()
+    if not txt:
+        return None
+    try:
+        obj = json.loads(txt)
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", txt, re.S)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+                return obj if isinstance(obj, dict) else None
+            except json.JSONDecodeError:
+                return None
+    return None
 
-    if re.search(r"\b(lab|hw)\s*\d+\b", low):
-        asn_score += 2
-    if lec_score > asn_score and lec_score >= crs_score and lec_score > 0:
-        return "lecture"
-    if asn_score > crs_score and asn_score > 0:
-        return "assignment"
-    if crs_score > 0:
-        return "course"
-    if str(state.get("active_assign_id") or "").strip():
-        return "assignment"
-    return "course"
+
+def route_turn_with_llm(
+    user_text: str,
+    state: Mapping[str, Any],
+    chat_model: Any = None,
+) -> tuple[RouteName, Optional[AssistMode], str]:
+    """Use the LLM to route a student turn and detect per-turn assist_mode overrides."""
+    fallback_route: RouteName = "assignment" if str(state.get("active_assign_id") or "").strip() else "course"
+    prompt = (user_text or "").strip()
+    if not prompt or chat_model is None:
+        return fallback_route, None, ""
+
+    ctx_lines = [f"Student message: {prompt[:1500]}"]
+    if state.get("active_course"):
+        ctx_lines.append(f"Active course: {state['active_course']}")
+    if state.get("active_assign_id"):
+        ctx_lines.append(f"Active assignment id: {state['active_assign_id']}")
+
+    try:
+        bound = chat_model.bind_tools([], tool_choice="none") if hasattr(chat_model, "bind_tools") else chat_model
+        resp = bound.invoke([SystemMessage(content=_ROUTER_SYSTEM_PROMPT), HumanMessage(content="\n".join(ctx_lines))])
+        parsed = _parse_router_json(message_text(resp))
+    except Exception:
+        return fallback_route, None, ""
+
+    if not parsed:
+        return fallback_route, None, ""
+
+    raw_route = str(parsed.get("route") or "").strip().lower()
+    chosen_route: RouteName = raw_route if raw_route in ("course", "assignment", "lecture") else fallback_route  # type: ignore[assignment]
+    raw_mode = str(parsed.get("assist_mode_override") or "").strip().lower()
+    override_mode: Optional[AssistMode] = raw_mode if raw_mode in ("socratic", "direct") else None  # type: ignore[assignment]
+    override_reason = str(parsed.get("override_reason") or "").strip()
+    if override_mode is not None and not override_reason:
+        override_reason = f"Student requested {override_mode} tutoring mode for this turn."
+    return chosen_route, override_mode, override_reason
+
+
+def classify_route(user_text: str, state: Mapping[str, Any], chat_model: Any = None) -> RouteName:
+    """Classify a student turn into `course`, `assignment`, or `lecture` via the LLM."""
+    chosen, _, _ = route_turn_with_llm(user_text, state, chat_model)
+    return chosen
 
 
 def _detect_active_course(prompt_text: str, memory: MemoryStore, current: str) -> str:
@@ -142,26 +176,6 @@ def _resolve_turn_assist_mode(
     else:
         base_mode = saved_mode
 
-    override_mode, override_reason = detect_assist_mode_override(prompt_text)
-    if override_mode is not None:
-        ctx.memory.add_audit(
-            run_id=run_id,
-            tool_name="assist_mode_override",
-            risk_tier="read",
-            status="overridden",
-            args={
-                "thread_id": thread_id,
-                "saved_mode": saved_mode,
-                "effective_mode": override_mode,
-                "prompt": prompt_text[:200],
-            },
-            result={
-                "override_reason": override_reason,
-                "saved_mode": saved_mode,
-                "effective_mode": override_mode,
-            },
-        )
-        return override_mode, override_reason
     return base_mode, ""
 
 
@@ -226,13 +240,50 @@ def build_prepare_node(ctx: GraphNodeContext) -> Callable[[SupervisorState, Runn
     return prepare_turn
 
 
+def _dynamic_mcp_tool_names(ctx: GraphNodeContext) -> list[str]:
+    names: list[str] = []
+    for spec in ctx.registry.list_specs():
+        if spec.name.startswith("mcp_") or spec.description.startswith("[MCP:"):
+            names.append(spec.name)
+    return names
+
+
 def build_route_node(ctx: GraphNodeContext) -> Callable[[SupervisorState, RunnableConfig], dict[str, Any]]:
     def route_supervisor(state: SupervisorState, config: RunnableConfig) -> dict[str, Any]:
         run_id = resolve_run_id(state, config)
+        thread_id = resolve_thread_id(state, config)
         prompt_text = latest_human_text(list(state.get("messages") or []))
-        chosen: RouteName = ctx.router_fn(prompt_text, state) if ctx.router_fn is not None else classify_route(prompt_text, state)
+        updates: dict[str, Any] = {}
+        if ctx.router_fn is not None:
+            chosen: RouteName = ctx.router_fn(prompt_text, state)
+        else:
+            chosen, override_mode, override_reason = route_turn_with_llm(prompt_text, state, ctx.chat_model)
+            explicit_mode = str(state.get("explicit_assist_mode") or "").strip()
+            if override_mode is not None and not explicit_mode:
+                default_mode: AssistMode = "do_then_teach" if ctx.config.socratic_default else "direct"
+                saved_mode = ctx.memory.get_pref("assist_mode", default_mode)
+                ctx.memory.add_audit(
+                    run_id=run_id,
+                    tool_name="assist_mode_override",
+                    risk_tier="read",
+                    status="overridden",
+                    args={
+                        "thread_id": thread_id,
+                        "saved_mode": saved_mode,
+                        "effective_mode": override_mode,
+                        "prompt": prompt_text[:200],
+                    },
+                    result={
+                        "override_reason": override_reason,
+                        "saved_mode": saved_mode,
+                        "effective_mode": override_mode,
+                    },
+                )
+                updates["assist_mode"] = override_mode
+                updates["override_reason"] = override_reason
         emit_step_progress(ctx.bus, run_id=run_id, node="supervisor.route", label=f"Routing to {chosen}...", iter_num=0)
-        return {"route": chosen}
+        updates["route"] = chosen
+        return updates
 
     return route_supervisor
 
@@ -254,6 +305,9 @@ def _make_agent_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[[
         emit_step_progress(ctx.bus, run_id=run_id, node=f"{scope_name}.agent", label=label, iter_num=step_num)
 
         scoped_names = [name for name in SUBGRAPH_TOOLS[scope_name] if ctx.registry.get(name) is not None]
+        for mcp_name in _dynamic_mcp_tool_names(ctx):
+            if mcp_name not in scoped_names:
+                scoped_names.append(mcp_name)
         if scope_name == "assignment" and str(state.get("assist_mode") or "") == "socratic":
             scoped_names = [name for name in scoped_names if name not in SOCRATIC_WITHHELD_ASSIGNMENT_TOOLS]
 
@@ -287,9 +341,10 @@ def _make_agent_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[[
 
 
 def _make_tools_node(scope_name: RouteName, ctx: GraphNodeContext) -> Callable[[SupervisorState, RunnableConfig], dict[str, Any]]:
-    allowed_set = set(SUBGRAPH_TOOLS[scope_name])
+    base_allowed = set(SUBGRAPH_TOOLS[scope_name])
 
     def tools_node(state: SupervisorState, config: RunnableConfig) -> dict[str, Any]:
+        allowed_set = base_allowed | set(_dynamic_mcp_tool_names(ctx))
         run_id = resolve_run_id(state, config)
         thread_id = resolve_thread_id(state, config)
         messages = list(state.get("messages") or [])

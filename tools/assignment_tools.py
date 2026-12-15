@@ -10,6 +10,11 @@ from typing import Any, Optional
 
 from core.events import EventBus, EventType
 from core.memory import MemoryStore
+from core.style import (
+    calibrate_markdown,
+    extract_voice_fingerprint,
+    lint_markdown_style,
+)
 from core.sandbox import (
     PathEscapeError,
     Tier1Sandbox,
@@ -247,6 +252,7 @@ def build_assignment_tools(
     *,
     data_dir: Path | str,
     bus: Optional[EventBus] = None,
+    provider: Optional[Any] = None,
 ) -> list[ToolSpec]:
     base_data_dir = Path(data_dir).resolve()
     sandbox = Tier1Sandbox(base_data_dir)
@@ -729,6 +735,187 @@ def build_assignment_tools(
             memory.delete_artifact(undo["artifact_id"])
         return f"Deleted generated report '{undo.get('rel_path', out_path.name)}'."
 
+    # 5. style_calibrate_text ------------------------------------------------
+    def _style_tier(args: dict[str, Any]) -> RiskTier:
+        action = str(args.get("action", "lint")).strip().lower()
+        return RiskTier.READ if action == "lint" else RiskTier.REVERSIBLE
+
+    def _style_calibrate_text(args: dict[str, Any]) -> ToolResult:
+        action = str(args.get("action", "lint")).strip().lower()
+        if action not in {"lint", "calibrate"}:
+            msg = f"Unknown action '{action}'. Expected 'lint' or 'calibrate'."
+            return ToolResult(ok=False, summary=msg, error=msg)
+
+        assign_id = str(args.get("assign_id", "")).strip()
+        course_code = str(args.get("course_code", "")).strip().upper()
+        rel_path = str(args.get("rel_path", "")).strip()
+        thread_id = str(args.get("thread_id", "")).strip()
+        raw_text = args.get("text")
+
+        target_file: Optional[Path] = None
+        norm_rel = ""
+        prev_bytes_b64 = ""
+        prev_artifact: Optional[dict[str, Any]] = None
+        if raw_text is None or not str(raw_text).strip():
+            if not (assign_id and course_code and rel_path):
+                msg = "Provide either 'text' or ('assign_id', 'course_code', 'rel_path')."
+                return ToolResult(ok=False, summary=msg, error=msg)
+            ws_dir = resolve_workspace_dir(base_data_dir, course_code, assign_id)
+            try:
+                target_file = resolve_jailed_path(ws_dir, rel_path)
+            except PathEscapeError as exc:
+                return ToolResult(ok=False, summary=str(exc), error=str(exc))
+            if not target_file.exists() or not target_file.is_file():
+                msg = f"File not found in workspace: '{rel_path}'."
+                return ToolResult(ok=False, summary=msg, error=msg)
+            norm_rel = target_file.relative_to(ws_dir.resolve()).as_posix()
+            prev_bytes = target_file.read_bytes()
+            prev_bytes_b64 = base64.b64encode(prev_bytes).decode("ascii")
+            source_text = prev_bytes.decode("utf-8", errors="replace")
+            prev_artifact = next(
+                (a for a in memory.list_artifacts(assign_id=assign_id, course_code=course_code) if a["rel_path"] == norm_rel),
+                None,
+            )
+        else:
+            source_text = str(raw_text)
+            if assign_id and course_code and rel_path:
+                ws_dir = resolve_workspace_dir(base_data_dir, course_code, assign_id)
+                try:
+                    target_file = resolve_jailed_path(ws_dir, rel_path)
+                    norm_rel = target_file.relative_to(ws_dir.resolve()).as_posix()
+                    if target_file.exists() and target_file.is_file():
+                        prev_bytes_b64 = base64.b64encode(target_file.read_bytes()).decode("ascii")
+                    prev_artifact = next(
+                        (a for a in memory.list_artifacts(assign_id=assign_id, course_code=course_code) if a["rel_path"] == norm_rel),
+                        None,
+                    )
+                except PathEscapeError as exc:
+                    return ToolResult(ok=False, summary=str(exc), error=str(exc))
+
+        if action == "lint":
+            report = lint_markdown_style(source_text)
+            report_dict = {
+                "ai_cliche_hits": report.ai_cliche_hits,
+                "cliche_count": report.cliche_count,
+                "burstiness_std": report.burstiness_std,
+                "em_dash_count": report.em_dash_count,
+                "flagged_paragraphs": report.flagged_paragraphs,
+                "needs_calibration": report.needs_calibration,
+            }
+            if assign_id and course_code:
+                memory.update_submission_meta(
+                    assign_id=assign_id,
+                    course_code=course_code,
+                    style_report=report_dict,
+                    thread_id=thread_id,
+                )
+            return ToolResult(
+                ok=True,
+                summary=(
+                    f"Style lint: {report.cliche_count} cliche(s), "
+                    f"burstiness std={report.burstiness_std}, em_dashes={report.em_dash_count}, "
+                    f"needs_calibration={report.needs_calibration}."
+                ),
+                data={"report": report_dict},
+            )
+
+        samples_path = str(args.get("samples_path", "")).strip()
+        fp = extract_voice_fingerprint(samples_path if samples_path else None)
+        cal = calibrate_markdown(
+            source_text,
+            voice_fingerprint=fp,
+            provider=provider,
+            force=bool(args.get("force", False)),
+        )
+        style_report = {
+            "changed": cal.changed,
+            "reverted": cal.reverted,
+            "warning": cal.warning,
+            "locked_spans_total": cal.locked_spans_total,
+            "locked_spans_preserved": cal.locked_spans_preserved,
+            "before": {
+                "cliche_count": cal.before_report.cliche_count,
+                "burstiness_std": cal.before_report.burstiness_std,
+                "em_dash_count": cal.before_report.em_dash_count,
+                "needs_calibration": cal.before_report.needs_calibration,
+            },
+            "after": {
+                "cliche_count": cal.after_report.cliche_count,
+                "burstiness_std": cal.after_report.burstiness_std,
+                "em_dash_count": cal.after_report.em_dash_count,
+                "needs_calibration": cal.after_report.needs_calibration,
+            },
+        }
+        if assign_id and course_code:
+            memory.update_submission_meta(
+                assign_id=assign_id,
+                course_code=course_code,
+                style_report=style_report,
+                thread_id=thread_id,
+            )
+
+        undo_data: Optional[dict[str, Any]] = None
+        if cal.changed and target_file is not None and norm_rel:
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            target_file.write_text(cal.text, encoding="utf-8")
+            digest = file_sha256(target_file)
+            art = memory.upsert_artifact(
+                assign_id=assign_id,
+                course_code=course_code,
+                rel_path=norm_rel,
+                abs_path=str(target_file),
+                sha256=digest,
+                produced_by="style_calibrator",
+                status="draft",
+                thread_id=thread_id,
+            )
+            _emit(
+                bus,
+                EventType.ARTIFACT_UPDATED,
+                assign_id=assign_id,
+                course_code=course_code,
+                rel_path=norm_rel,
+                sha256=digest,
+                status=art.get("status", "draft"),
+            )
+            if prev_bytes_b64:
+                undo_data = {
+                    "abs_path": str(target_file),
+                    "prev_bytes_b64": prev_bytes_b64,
+                    "prev_artifact": prev_artifact,
+                    "rel_path": norm_rel,
+                }
+
+        summary = (
+            f"Calibrated text ({cal.locked_spans_preserved}/{cal.locked_spans_total} protected spans preserved)."
+            if cal.changed
+            else (cal.warning or "Text already meets natural style checks; no rewrite needed.")
+        )
+        return ToolResult(
+            ok=True,
+            summary=summary,
+            data={"text": cal.text, "style_report": style_report},
+            undo_data=undo_data,
+        )
+
+    def _undo_style_calibrate(undo: dict[str, Any]) -> str:
+        abs_path = Path(undo["abs_path"])
+        rel_path = undo.get("rel_path", abs_path.name)
+        abs_path.write_bytes(base64.b64decode(undo.get("prev_bytes_b64", "")))
+        prev_art = undo.get("prev_artifact")
+        if isinstance(prev_art, dict):
+            memory.upsert_artifact(
+                assign_id=prev_art["assign_id"],
+                course_code=prev_art["course_code"],
+                rel_path=prev_art["rel_path"],
+                abs_path=prev_art["abs_path"],
+                sha256=prev_art.get("sha256", ""),
+                produced_by=prev_art.get("produced_by", "agent"),
+                status=prev_art.get("status", "draft"),
+                thread_id=prev_art.get("thread_id", ""),
+            )
+        return f"Restored '{rel_path}' prior to style calibration."
+
     return [
         ToolSpec(
             name="workspace_file_op",
@@ -853,5 +1040,35 @@ def build_assignment_tools(
             badge_key="notes",
             handler=_report_build_document,
             undo_handler=_undo_report_build,
+        ),
+        ToolSpec(
+            name="style_calibrate_text",
+            description=(
+                "Lint Markdown prose for AI-cliches/burstiness or calibrate it to match the student's writing voice "
+                "while strictly preserving all code blocks, math, and citations."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["lint", "calibrate"],
+                        "description": "'lint' inspects style without modifying text; 'calibrate' rewrites flagged prose.",
+                    },
+                    "text": {"type": "string", "description": "Optional Markdown text to lint/calibrate."},
+                    "assign_id": {"type": "string", "description": "Optional assignment identifier."},
+                    "course_code": {"type": "string", "description": "Optional course code."},
+                    "rel_path": {"type": "string", "description": "Optional relative workspace Markdown file path."},
+                    "samples_path": {"type": "string", "description": "Optional path to student writing sample(s)."},
+                    "force": {"type": "boolean", "description": "Force calibration even if lint threshold passes."},
+                    "thread_id": {"type": "string", "description": "Optional thread_id."},
+                },
+                "required": ["action"],
+            },
+            risk_tier=RiskTier.READ,
+            tier_resolver=_style_tier,
+            badge_key="notes",
+            handler=_style_calibrate_text,
+            undo_handler=_undo_style_calibrate,
         ),
     ]

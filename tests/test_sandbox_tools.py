@@ -496,12 +496,80 @@ def test_voice_calibrator_lock_integrity_and_revert() -> None:
         assert res_bad.locked_spans_preserved == res_bad.locked_spans_total
 
 
+def test_style_calibrate_text_tool_lint_and_calibrate() -> None:
+    from core.llm import LLMProvider, LLMResponse
+
+    class _StyleStubProvider(LLMProvider):
+        provider_id = "stub"
+        model_name = "stub-style"
+
+        def generate(self, system_prompt, messages, registry, *, allow_tools=True):
+            body = messages[-1].content.split("tokens intact:\n\n", 1)[1]
+            rewritten = body.replace(
+                "In today's fast-paced world, it is important to note that we delve into",
+                "We analyze",
+            )
+            return LLMResponse(text=rewritten)
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        mem = MemoryStore(tmp / "test.db")
+        try:
+            bus = EventBus()
+            reg = ToolRegistry()
+            reg.register_many(build_assignment_tools(mem, data_dir=tmp, bus=bus, provider=_StyleStubProvider()))
+            pol = PolicyEngine(mem, reg, bus)
+            pol.execute_or_queue(
+                "workspace_file_op",
+                {
+                    "assign_id": "a_style",
+                    "course_code": "DSC201",
+                    "op": "write",
+                    "rel_path": "draft.md",
+                    "content": (
+                        "In today's fast-paced world, it is important to note that we delve into "
+                        "ridge regression with `alpha = 0.1`.\n"
+                    ),
+                },
+                run_id="r_st",
+                step=1,
+            )
+            r_lint = pol.execute_or_queue(
+                "style_calibrate_text",
+                {"action": "lint", "assign_id": "a_style", "course_code": "DSC201", "rel_path": "draft.md"},
+                run_id="r_st",
+                step=2,
+            )
+            assert r_lint.status == "executed"
+            assert r_lint.risk_tier == RiskTier.READ
+            assert r_lint.llm_payload["data"]["report"]["needs_calibration"] is True
+
+            r_cal = pol.execute_or_queue(
+                "style_calibrate_text",
+                {"action": "calibrate", "assign_id": "a_style", "course_code": "DSC201", "rel_path": "draft.md"},
+                run_id="r_st",
+                step=3,
+            )
+            assert r_cal.status == "executed"
+            assert r_cal.risk_tier == RiskTier.REVERSIBLE
+            assert r_cal.undoable is True
+            assert "We analyze ridge regression" in r_cal.llm_payload["data"]["text"]
+            assert "`alpha = 0.1`" in r_cal.llm_payload["data"]["text"]
+            sub = mem.get_submission_by_assign("a_style", "DSC201")
+            assert sub is not None and sub["style_report"]["changed"] is True
+            ok_undo, _ = pol.undo(r_cal.audit_id)
+            assert ok_undo is True
+        finally:
+            mem.close()
+
+
 if __name__ == "__main__":
     for fn in (
         test_workspace_file_op_jail_and_undo,
         test_sandbox_python_ipynb_sql_timeout_missing_and_confirm,
         test_rubric_manage_and_report_builder,
         test_voice_calibrator_lock_integrity_and_revert,
+        test_style_calibrate_text_tool_lint_and_calibrate,
     ):
         fn()
         print(f"PASS {fn.__name__}")

@@ -14,7 +14,13 @@ from langchain_core._api.beta_decorator import LangChainBetaWarning
 from langchain_core.messages import AIMessage, BaseMessage
 from langgraph.errors import GraphRecursionError
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.stream.transformers import CustomTransformer, UpdatesTransformer
+try:
+    from langgraph.stream.transformers import CustomTransformer, UpdatesTransformer
+    _HAS_V3_STREAM = True
+except ImportError:
+    CustomTransformer = None  # type: ignore[assignment,misc]
+    UpdatesTransformer = None  # type: ignore[assignment,misc]
+    _HAS_V3_STREAM = False
 
 from .events import EventBus, EventType
 from .graph_hitl import extract_pending_interrupt, merge_snapshot_values
@@ -171,21 +177,49 @@ def execute_graph_stream(
     try:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=LangChainBetaWarning)
-            stream = graph.stream_events(
-                graph_input,
-                config=run_config,
-                version="v3",
-                transformers=[UpdatesTransformer, CustomTransformer],
-            )
-            for ev in stream:
-                method = ev.get("method")
-                data = (ev.get("params") or {}).get("data")
-                if method == "values" and isinstance(data, Mapping):
-                    latest_stream_state = dict(data)
-                elif method == "custom" and isinstance(data, Mapping) and data.get("kind") == "approval_outcome":
-                    if data.get("outcome") is not None:
-                        last_approval_outcome = data.get("outcome")
-            final_state = dict(stream.output or {})
+            if _HAS_V3_STREAM and hasattr(graph, "stream_events"):
+                stream = graph.stream_events(
+                    graph_input,
+                    config=run_config,
+                    version="v3",
+                    transformers=[UpdatesTransformer, CustomTransformer],
+                )
+                for ev in stream:
+                    method = ev.get("method")
+                    data = (ev.get("params") or {}).get("data")
+                    if method == "values" and isinstance(data, Mapping):
+                        latest_stream_state = dict(data)
+                    elif method == "custom" and isinstance(data, Mapping) and data.get("kind") == "approval_outcome":
+                        if data.get("outcome") is not None:
+                            last_approval_outcome = data.get("outcome")
+                final_state = dict(stream.output or {})
+            else:
+                for item in graph.stream(
+                    graph_input,
+                    config=run_config,
+                    stream_mode=["values", "custom"],
+                    subgraphs=True,
+                ):
+                    if isinstance(item, tuple) and len(item) == 3:
+                        ns, mode, data = item
+                    elif isinstance(item, tuple) and len(item) == 2:
+                        ns, mode, data = (), item[0], item[1]
+                    else:
+                        continue
+                    if mode == "values" and isinstance(data, Mapping):
+                        if not ns:
+                            latest_stream_state = dict(data)
+                        else:
+                            for k, v in data.items():
+                                if v or k not in latest_stream_state:
+                                    latest_stream_state[k] = v
+                    elif mode == "custom" and isinstance(data, Mapping) and data.get("kind") == "approval_outcome":
+                        if data.get("outcome") is not None:
+                            last_approval_outcome = data.get("outcome")
+                final_state = partial_state_snapshot(graph, thread_id)
+                for k, v in latest_stream_state.items():
+                    if v or k not in final_state:
+                        final_state[k] = v
     except GraphRecursionError:
         partial = partial_state_snapshot(graph, thread_id)
         for k, v in latest_stream_state.items():

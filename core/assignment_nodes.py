@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 
 from .assignment_debrief import (
@@ -38,63 +38,6 @@ SOCRATIC_WITHHELD_ASSIGNMENT_TOOLS: frozenset[str] = frozenset(
     }
 )
 
-_SOCRATIC_OVERRIDE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(
-            r"\b(?:just\s+quiz\s+me|quiz\s+me(?:\s+only)?|only\s+ask\s+questions|socratic\s+mode)\b",
-            re.IGNORECASE,
-        ),
-        "Student asked for quiz/Socratic guidance for this turn.",
-    ),
-    (
-        re.compile(
-            r"\b(?:don'?t|do\s+not)\s+(?:write|give\s+me|generate)\s+(?:the\s+)?(?:code|solution|answer)\b",
-            re.IGNORECASE,
-        ),
-        "Student requested no direct code/solution authoring for this turn.",
-    ),
-    (
-        re.compile(
-            r"\b(?:hints?\s+only|only\s+hints?|guide\s+me\s+without\s+(?:writing|doing)|teach\s+me\s+without\s+doing)\b",
-            re.IGNORECASE,
-        ),
-        "Student requested hints-only guidance without authoring.",
-    ),
-)
-
-_DIRECT_OVERRIDE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(
-            r"\b(?:only\s+fix\s+(?:the\s+)?syntax|just\s+fix\s+(?:the\s+)?syntax)\b",
-            re.IGNORECASE,
-        ),
-        "Student requested direct syntax fix without Socratic debrief.",
-    ),
-    (
-        re.compile(
-            r"\b(?:no\s+explanation|without\s+explanation|skip\s+(?:the\s+)?(?:debrief|socratic|questions)|no\s+debrief|no\s+quiz|don'?t\s+quiz\s+me|direct\s+mode)\b",
-            re.IGNORECASE,
-        ),
-        "Student explicitly opted out of Socratic explanation/debrief for this turn.",
-    ),
-)
-
-_POLICY_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bai\s+is\s+(?:explicitly|strictly)\s+forbidden\b", re.IGNORECASE),
-    re.compile(
-        r"\b(?:use\s+of\s+)?(?:ai|generative\s+ai|llm|llms|chatgpt|copilot)\s+(?:is|are)\s+"
-        r"(?:explicitly\s+|strictly\s+)?(?:forbidden|prohibited|banned|not\s+allowed|not\s+permitted)\b",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"\bno\s+(?:ai|generative\s+ai|llm|chatgpt|copilot)\s+(?:tools?\s+|assistance\s+)?(?:allowed|permitted|may\s+be\s+used)\b",
-        re.IGNORECASE,
-    ),
-    re.compile(r"\bstrictly\s+no\s+ai\b", re.IGNORECASE),
-    re.compile(r"\bzero\s+ai\s+(?:policy|tolerance)\b", re.IGNORECASE),
-    re.compile(r"\bwithout\s+(?:using\s+)?(?:any\s+)?(?:ai|generative\s+ai)\s+assistance\b", re.IGNORECASE),
-)
-
 _NON_BLOCKING_EXEC_TOOLS: frozenset[str] = frozenset(
     {
         "moodle_list_deadlines",
@@ -106,37 +49,87 @@ _NON_BLOCKING_EXEC_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+_MODE_OVERRIDE_PROMPT = (
+    "You classify whether a student message explicitly requests a different tutoring mode for THIS turn only.\n"
+    "Respond ONLY with valid JSON: "
+    '{"assist_mode": "" | "socratic" | "direct", "reason": "<short reason>"}.\n'
+    '- "socratic": student asks for quiz-only, hints-only, or explicitly asks not to write code/answers.\n'
+    '- "direct": student explicitly asks for a direct answer/fix without Socratic debrief or explanation.\n'
+    '- "": no explicit mode override requested.'
+)
 
-def detect_assist_mode_override(user_text: str) -> tuple[Optional[AssistMode], str]:
-    """Detect explicit per-turn intent overrides without altering persisted preferences."""
+_POLICY_SCAN_PROMPT = (
+    "You are an academic integrity policy scanner. Inspect the assignment/course text and decide whether "
+    "the instructor restricts or forbids using AI / generative AI / LLMs / ChatGPT / Copilot.\n"
+    "Respond ONLY with valid JSON: "
+    '{"ai_restricted": true | false, "snippet": "<exact short quote if restricted, else empty>"}.'
+)
+
+
+def _parse_json_object(raw: str) -> Optional[dict[str, Any]]:
+    txt = (raw or "").strip()
+    if not txt:
+        return None
+    try:
+        obj = json.loads(txt)
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", txt, re.S)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+                return obj if isinstance(obj, dict) else None
+            except json.JSONDecodeError:
+                return None
+    return None
+
+
+def detect_assist_mode_override(
+    user_text: str,
+    chat_model: Any = None,
+) -> tuple[Optional[AssistMode], str]:
+    """Use the LLM to detect explicit per-turn assist_mode overrides without altering saved prefs."""
     text = (user_text or "").strip()
-    if not text:
+    if not text or chat_model is None:
         return None, ""
-    for pat, reason in _SOCRATIC_OVERRIDE_PATTERNS:
-        if pat.search(text):
-            return "socratic", reason
-    for pat, reason in _DIRECT_OVERRIDE_PATTERNS:
-        if pat.search(text):
-            return "direct", reason
+    try:
+        bound = chat_model.bind_tools([], tool_choice="none") if hasattr(chat_model, "bind_tools") else chat_model
+        resp = bound.invoke([SystemMessage(content=_MODE_OVERRIDE_PROMPT), HumanMessage(content=text[:1200])])
+        parsed = _parse_json_object(message_text(resp))
+    except Exception:
+        return None, ""
+    if not parsed:
+        return None, ""
+    mode = str(parsed.get("assist_mode") or "").strip().lower()
+    if mode in ("socratic", "direct"):
+        reason = str(parsed.get("reason") or f"LLM detected {mode} mode request.").strip()
+        return mode, reason  # type: ignore[return-value]
     return None, ""
 
 
-def scan_assignment_policy(text: str) -> str:
-    """Inspect brief/document text for AI-restriction clauses (Option C)."""
+def scan_assignment_policy(text: str, chat_model: Any = None) -> str:
+    """Use the LLM to inspect brief/document text for AI-restriction clauses (Option C)."""
     raw = (text or "").strip()
-    if not raw:
+    if not raw or chat_model is None:
         return ""
-    for pat in _POLICY_PATTERNS:
-        m = pat.search(raw)
-        if m:
-            start = max(0, m.start() - 40)
-            end = min(len(raw), m.end() + 80)
-            snippet = " ".join(raw[start:end].split()).strip(" .,:;")
-            return (
-                f"Academic policy advisory (Option C): Brief mentions '{snippet}'. "
-                "Continuing full execution—verify instructor guidelines before submitting."
-            )
-    return ""
+    try:
+        bound = chat_model.bind_tools([], tool_choice="none") if hasattr(chat_model, "bind_tools") else chat_model
+        resp = bound.invoke([SystemMessage(content=_POLICY_SCAN_PROMPT), HumanMessage(content=raw[:6000])])
+        parsed = _parse_json_object(message_text(resp))
+    except Exception:
+        return ""
+    if not parsed or not parsed.get("ai_restricted"):
+        return ""
+    snippet = " ".join(str(parsed.get("snippet") or "").split()).strip(" .,:;")
+    if snippet:
+        return (
+            f"Academic policy advisory (Option C): Brief mentions '{snippet}'. "
+            "Continuing full execution; verify instructor guidelines before submitting."
+        )
+    return (
+        "Academic policy advisory (Option C): Instructor text indicates AI use restrictions. "
+        "Continuing full execution; verify instructor guidelines before submitting."
+    )
 
 
 def _extract_readable_text(raw: str) -> str:
@@ -214,7 +207,7 @@ def apply_policy_advisory_if_detected(
         return {}
 
     combined_text, assign_title = _gather_brief_texts(state, ctx, extra_texts=extra_texts)
-    warning = scan_assignment_policy(combined_text)
+    warning = scan_assignment_policy(combined_text, chat_model=ctx.chat_model)
     if not warning:
         existing = str(state.get("policy_warning") or "").strip()
         if not existing:

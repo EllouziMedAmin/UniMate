@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,33 @@ class _ScriptedAssignmentProvider(LLMProvider):
         self._handler = handler
         self.calls: list[dict[str, Any]] = []
 
+    @staticmethod
+    def _simulate_router(messages: list[LLMMessage]) -> LLMResponse:
+        txt = (messages[-1].content if messages else "").lower()
+        mode = ""
+        reason = ""
+        if "quiz me" in txt or "don't write code" in txt:
+            mode = "socratic"
+            reason = "Student asked for quiz-only guidance without code."
+        elif "only fix syntax" in txt or "no explanation" in txt:
+            mode = "direct"
+            reason = "Student opted out of explanation/debrief for this turn."
+        return LLMResponse(
+            text=json.dumps({"route": "assignment", "assist_mode_override": mode, "override_reason": reason})
+        )
+
+    @staticmethod
+    def _simulate_policy(messages: list[LLMMessage]) -> LLMResponse:
+        txt = messages[-1].content if messages else ""
+        low = txt.lower()
+        if "explicitly forbidden" in low:
+            return LLMResponse(text=json.dumps({"ai_restricted": True, "snippet": "AI is explicitly forbidden"}))
+        if "strictly forbidden" in low:
+            return LLMResponse(
+                text=json.dumps({"ai_restricted": True, "snippet": "Generative AI is strictly forbidden"})
+            )
+        return LLMResponse(text='{"ai_restricted": false, "snippet": ""}')
+
     def generate(
         self,
         system_prompt: str,
@@ -45,6 +73,11 @@ class _ScriptedAssignmentProvider(LLMProvider):
             "tool_names": registry.names(),
             "allow_tools": allow_tools,
         }
+        sys_low = system_prompt.lower()
+        if "supervisor router" in sys_low:
+            return self._simulate_router(messages)
+        if "academic integrity policy scanner" in sys_low:
+            return self._simulate_policy(messages)
         self.calls.append(call_info)
         return self._handler(call_info, len(self.calls))
 
@@ -114,8 +147,8 @@ def test_policy_scanner_option_c_emits_persists_audits_and_continues(tmp_path: P
     assert res.status == "completed"
     assert res.route == "assignment"
     assert "AI is explicitly forbidden" in res.policy_warning
-    # Option C keeps ALL 9 assignment tools enabled and completes tool execution
-    assert set(prov.calls[0]["tool_names"]) == set(SUBGRAPH_TOOLS["assignment"])
+    # Option C keeps ALL registered assignment tools enabled and completes tool execution
+    assert set(prov.calls[0]["tool_names"]) == (set(SUBGRAPH_TOOLS["assignment"]) & set(reg.names()))
     assert res.tool_steps == 1
     assert any("HW2 Outline" in k or "HW2_Outline" in k for k in res.artifacts) or len(mem.list_notes("DS201")) == 1
 
@@ -331,7 +364,7 @@ def test_assist_mode_preferences_socratic_withholding_and_direct_skip(tmp_path: 
     )
     unsub()
     assert res_dir.assist_mode == "direct"
-    assert set(prov.calls[-1]["tool_names"]) == set(SUBGRAPH_TOOLS["assignment"])
+    assert set(prov.calls[-1]["tool_names"]) == (set(SUBGRAPH_TOOLS["assignment"]) & set(reg.names()))
     assert "assignment.socratic_debrief" not in steps_direct
 
     sup.close()
@@ -372,7 +405,7 @@ def test_soft_intent_override_logs_audit_and_keeps_saved_pref(tmp_path: Path) ->
     r_norm = sup.run_turn("Normal assignment draft note for DS201 HW2", thread_id="t_override")
     assert r_norm.assist_mode == "do_then_teach"
     assert r_norm.override_reason == ""
-    assert set(SUBGRAPH_TOOLS["assignment"]) <= set(prov.calls[1]["tool_names"])
+    assert (set(SUBGRAPH_TOOLS["assignment"]) & set(reg.names())) <= set(prov.calls[1]["tool_names"])
 
     # 3. Soft override to Direct on a single turn skips socratic_debrief
     steps_ov: list[str] = []

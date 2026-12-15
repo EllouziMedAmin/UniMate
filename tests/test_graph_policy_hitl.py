@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -24,6 +25,33 @@ class _ScriptedRuntimeProvider(LLMProvider):
         self._handler = handler
         self.calls: list[dict[str, Any]] = []
 
+    @staticmethod
+    def _simulate_router(messages: list[LLMMessage]) -> LLMResponse:
+        txt = (messages[-1].content if messages else "").lower()
+        route = "course"
+        if "assignment" in txt or "hw2" in txt or "rubric" in txt or "sandbox" in txt:
+            route = "assignment"
+        elif "lecture" in txt:
+            route = "lecture"
+        mode = ""
+        reason = ""
+        if "quiz me" in txt:
+            mode = "socratic"
+            reason = "Student asked for quiz-only guidance."
+        elif "only fix syntax" in txt or "no explanation" in txt:
+            mode = "direct"
+            reason = "Student opted out of explanation/debrief."
+        return LLMResponse(
+            text=json.dumps({"route": route, "assist_mode_override": mode, "override_reason": reason})
+        )
+
+    @staticmethod
+    def _simulate_policy(messages: list[LLMMessage]) -> LLMResponse:
+        txt = (messages[-1].content if messages else "").lower()
+        if "explicitly forbidden" in txt:
+            return LLMResponse(text=json.dumps({"ai_restricted": True, "snippet": "AI is explicitly forbidden"}))
+        return LLMResponse(text='{"ai_restricted": false, "snippet": ""}')
+
     def generate(
         self,
         system_prompt: str,
@@ -38,6 +66,11 @@ class _ScriptedRuntimeProvider(LLMProvider):
             "tool_names": registry.names(),
             "allow_tools": allow_tools,
         }
+        sys_low = system_prompt.lower()
+        if "supervisor router" in sys_low:
+            return self._simulate_router(messages)
+        if "academic integrity policy scanner" in sys_low:
+            return self._simulate_policy(messages)
         self.calls.append(info)
         return self._handler(info, len(self.calls))
 

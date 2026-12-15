@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -41,6 +42,34 @@ class _IntegratedScriptedProvider(LLMProvider):
         *,
         allow_tools: bool = True,
     ) -> LLMResponse:
+        sys_low = system_prompt.lower()
+        if "supervisor router" in sys_low:
+            txt = (messages[-1].content if messages else "").lower()
+            route = "course"
+            if "hw2" in txt or "assignment" in txt or "quiz me" in txt:
+                route = "assignment"
+            elif "lecture note" in txt:
+                route = "lecture"
+            mode = "socratic" if "just quiz me" in txt else ""
+            reason = "Student asked for quiz-only guidance." if mode else ""
+            return LLMResponse(
+                text=json.dumps({"route": route, "assist_mode_override": mode, "override_reason": reason}),
+                provider_used=self.provider_id,
+                model_used=self.model_name,
+            )
+        if "academic integrity policy scanner" in sys_low:
+            txt = (messages[-1].content if messages else "").lower()
+            if "explicitly forbidden" in txt:
+                return LLMResponse(
+                    text=json.dumps({"ai_restricted": True, "snippet": "AI is explicitly forbidden"}),
+                    provider_used=self.provider_id,
+                    model_used=self.model_name,
+                )
+            return LLMResponse(
+                text='{"ai_restricted": false, "snippet": ""}',
+                provider_used=self.provider_id,
+                model_used=self.model_name,
+            )
         self.calls.append({
             "system_prompt": system_prompt,
             "messages": list(messages),

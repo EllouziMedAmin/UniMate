@@ -483,11 +483,26 @@ class AgentRuntime:
         if get_flag(self.memory, PREF_GRAB, True):
             # Grab the highlighted text in parallel so the mic starts at once ("" if nothing selected).
             def _grab() -> None:
-                text, _reason, _title = capture_selection_detail()
+                text, reason, _title = capture_selection_detail()
                 grab["text"] = text
                 if text and self.lecture_mgr.is_voice_active:
-                    self.bus.publish(EventType.VOICE_STATE, active=True, ready=self.speech.is_loaded, status="",
-                                     transcript="", note=f"Using the text you selected ({len(text)} characters).")
+                    self.bus.publish(
+                        EventType.VOICE_STATE,
+                        active=True,
+                        ready=self.speech.is_loaded,
+                        status="",
+                        transcript="",
+                        note=f"Using the text you selected ({len(text)} characters).",
+                    )
+                elif not text and reason == "unimate_focused" and self.lecture_mgr.is_voice_active:
+                    self.bus.publish(
+                        EventType.VOICE_STATE,
+                        active=True,
+                        ready=self.speech.is_loaded,
+                        status="",
+                        transcript="",
+                        note="Listening (focus the other window first to include selected text).",
+                    )
 
             grab_thread = threading.Thread(target=_grab, name="unimate-grab-selection", daemon=True)
 
@@ -673,7 +688,7 @@ def create_runtime(
     registry.register_many(build_moodle_study_tools(moodle))
     registry.register_many(build_proactive_tools(memory, gemini_api_key=cfg.key_for_provider("gemini")))
     registry.register_many(build_workspace_tools(memory))
-    registry.register_many(build_assignment_tools(memory, data_dir=cfg.data_dir, bus=bus))
+    registry.register_many(build_assignment_tools(memory, data_dir=cfg.data_dir, bus=bus, provider=llm))
     registry.register_many(build_lecture_tools(memory, lecture_mgr, flashcards_dir=flashcards_dir))
     registry.register_many(build_capture_tools(memory, llm, config=cfg, moodle=moodle))
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,17 @@ class _ScriptedGraphProvider(LLMProvider):
     def __init__(self, handler) -> None:
         self._handler = handler
         self.calls: list[dict[str, Any]] = []
+        self.router_calls: list[dict[str, Any]] = []
+
+    @staticmethod
+    def _simulate_router(messages: list[LLMMessage]) -> LLMResponse:
+        txt = (messages[-1].content if messages else "").lower()
+        route = "course"
+        if "assignment" in txt or "rubric" in txt or "hw2" in txt:
+            route = "assignment"
+        elif "lecture" in txt or "flashcard" in txt or "save note" in txt or "save a note" in txt:
+            route = "lecture"
+        return LLMResponse(text=json.dumps({"route": route, "assist_mode_override": "", "override_reason": ""}))
 
     def generate(
         self,
@@ -55,6 +67,12 @@ class _ScriptedGraphProvider(LLMProvider):
             "tool_names": registry.names(),
             "allow_tools": allow_tools,
         }
+        sys_low = system_prompt.lower()
+        if "supervisor router" in sys_low:
+            self.router_calls.append(call_info)
+            return self._simulate_router(messages)
+        if "academic integrity policy scanner" in sys_low:
+            return LLMResponse(text='{"ai_restricted": false, "snippet": ""}')
         self.calls.append(call_info)
         return self._handler(call_info, len(self.calls))
 
@@ -137,7 +155,7 @@ def test_supervisor_state_reexports_and_subgraph_tool_counts(tmp_path: Path) -> 
     assert expected_keys <= set(SupervisorState.__annotations__.keys())
 
     for scope, tools in SUBGRAPH_TOOLS.items():
-        assert 6 <= len(tools) <= 10, f"{scope} expected 6..10 tools, got {len(tools)}"
+        assert len(tools) >= 10, f"{scope} expected >=10 tools, got {len(tools)}"
 
     merged = _merge_dict({"a.py": {"status": "draft"}}, {"a.py": {"sha256": "abc"}, "b.py": {"status": "ok"}})
     assert merged["a.py"] == {"status": "draft", "sha256": "abc"}
@@ -214,19 +232,34 @@ def test_supervisor_routing_and_scoped_tool_binding(tmp_path: Path) -> None:
 
     r_course = sup.run_turn("List my deadlines and check free calendar slots", thread_id="t_course")
     assert r_course.route == "course"
-    assert set(prov.calls[-1]["tool_names"]) == set(SUBGRAPH_TOOLS["course"])
+    assert set(prov.calls[-1]["tool_names"]) == (set(SUBGRAPH_TOOLS["course"]) & set(reg.names()))
 
     r_assign = sup.run_turn("Read the assignment rubric PDF and draft submission", thread_id="t_assign")
     assert r_assign.route == "assignment"
-    assert set(prov.calls[-1]["tool_names"]) == set(SUBGRAPH_TOOLS["assignment"])
+    assert set(prov.calls[-1]["tool_names"]) == (set(SUBGRAPH_TOOLS["assignment"]) & set(reg.names()))
 
     r_lec = sup.run_turn("Stop lecture recording and save flashcards", thread_id="t_lec")
     assert r_lec.route == "lecture"
-    assert set(prov.calls[-1]["tool_names"]) == set(SUBGRAPH_TOOLS["lecture"])
+    assert set(prov.calls[-1]["tool_names"]) == (set(SUBGRAPH_TOOLS["lecture"]) & set(reg.names()))
 
     r_note = sup.run_turn("Save note on SVD for DS201", thread_id="t_note_route")
     assert r_note.route == "lecture"
     assert "notes_save" in prov.calls[-1]["tool_names"]
+    assert len(prov.router_calls) >= 4
+
+    # Dynamically registered MCP tools are automatically exposed to LangGraph subgraphs
+    reg.register(
+        ToolSpec(
+            name="mcp_github_search",
+            description="[MCP:github] Search GitHub repositories.",
+            parameters={"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]},
+            risk_tier=RiskTier.READ,
+            badge_key="search",
+            handler=lambda a: ToolResult(ok=True, summary=f"MCP {a['q']}"),
+        )
+    )
+    sup.run_turn("Check course deadlines", thread_id="t_mcp_check")
+    assert "mcp_github_search" in prov.calls[-1]["tool_names"]
 
     # Guard against out-of-scope hallucinated tool calls inside a subgraph
     r_guard = sup.run_turn("Check course calendar out-of-scope test", thread_id="t_guard")
@@ -269,15 +302,24 @@ def test_stream_events_v3_emits_step_progress_and_token_delta(tmp_path: Path) ->
         "course.agent",
     ]
 
-    # Direct graph.stream_events(..., version="v3") call also drives EventBus events
+    # Direct graph streaming also drives EventBus events
     progress_events.clear()
     token_events.clear()
-    for _ in graph.stream_events(
-        {"messages": [HumanMessage(content="Explain gradient descent")], "thread_id": "t_stream_2"},
-        config={"configurable": {"thread_id": "t_stream_2"}, "recursion_limit": DEFAULT_RECURSION_LIMIT},
-        version="v3",
-    ):
-        pass
+    if hasattr(graph, "stream_events"):
+        for _ in graph.stream_events(
+            {"messages": [HumanMessage(content="Explain gradient descent")], "thread_id": "t_stream_2"},
+            config={"configurable": {"thread_id": "t_stream_2"}, "recursion_limit": DEFAULT_RECURSION_LIMIT},
+            version="v3",
+        ):
+            pass
+    else:
+        for _ in graph.stream(
+            {"messages": [HumanMessage(content="Explain gradient descent")], "thread_id": "t_stream_2"},
+            config={"configurable": {"thread_id": "t_stream_2"}, "recursion_limit": DEFAULT_RECURSION_LIMIT},
+            stream_mode=["values", "custom"],
+            subgraphs=True,
+        ):
+            pass
     assert len(progress_events) >= 3
     assert any("Found gradient descent" in t or t for t in token_events)
 
