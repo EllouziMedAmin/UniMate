@@ -7,7 +7,7 @@
 
 UniMate is a local-first desktop AI companion that moves beyond passive browser chatbots. It perceives your desktop context, syncs Moodle in the background, transcribes lectures 100% offline on CPU, executes multi-step coursework and career workflows across **58 real tools**, compiles publication-grade LaTeX CVs and HTML-to-PDF reports, and learns from past tool faults, all protected by a **3-tier Human-in-the-Loop safety policy**.
 
----
+----
 
 ## Key Capabilities
 
