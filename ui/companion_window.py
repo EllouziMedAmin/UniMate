@@ -482,12 +482,45 @@ def _paint_obsidian_panel(widget: QWidget, radius: float = 14.0, pad: int = 8):
 
 
 def make_tray_icon() -> QIcon:
-    pm = QPixmap(64, 64)
+    """Render a tightly cropped, crisp multi-size mascot icon for taskbar, tray, and windows."""
+    size = 256
+    pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
     canvas = MascotCanvas()
-    canvas.resize(64, 64)
+    canvas.set_state(MascotState.HAPPY, bounce=False)
+    canvas.resize(size, size)
     canvas.render(pm)
-    return QIcon(pm)
+
+    img = pm.toImage()
+    min_x, min_y, max_x, max_y = size, size, 0, 0
+    for y in range(size):
+        for x in range(size):
+            if img.pixelColor(x, y).alpha() > 40:
+                if x < min_x:
+                    min_x = x
+                if y < min_y:
+                    min_y = y
+                if x > max_x:
+                    max_x = x
+                if y > max_y:
+                    max_y = y
+
+    if max_x > min_x and max_y > min_y:
+        bw = max_x - min_x + 1
+        bh = max_y - min_y + 1
+        side = int(max(bw, bh) * 1.12)
+        cx = (min_x + max_x) * 0.5
+        cy = (min_y + max_y) * 0.5
+        x0 = max(0, min(size - side, int(cx - side * 0.5)))
+        y0 = max(0, min(size - side, int(cy - side * 0.5)))
+        cropped = pm.copy(x0, y0, min(side, size - x0), min(side, size - y0))
+    else:
+        cropped = pm
+
+    icon = QIcon()
+    for sz in (16, 24, 32, 48, 64, 128, 256):
+        icon.addPixmap(cropped.scaled(sz, sz, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+    return icon
 
 
 class _HoverDock(QWidget):
@@ -2084,7 +2117,9 @@ class MascotWindow(QWidget):
         self._place_bottom_right()
         self._setup_tray()
         self.drawer.sync_controls()
-        self.setWindowIcon(make_tray_icon())
+        icon = make_tray_icon()
+        self.setWindowIcon(icon)
+        self.drawer.setWindowIcon(icon)
 
     def _screen_geo(self):
         scr = QGuiApplication.screenAt(self.frameGeometry().center()) or self.screen() or QGuiApplication.primaryScreen()

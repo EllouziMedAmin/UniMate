@@ -17,14 +17,14 @@ from bs4 import BeautifulSoup
 log = logging.getLogger(__name__)
 
 DEFAULT_SEARCH_GEMINI_MODELS: tuple[str, ...] = (
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-3-flash-preview",
-    "gemini-2.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite-preview",
+    "gemini-2.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-3.7-flash",
+    "gemini-3.8-flash",
 )
 
 _COUNTRY_TO_DDGS_REGION: dict[str, str] = {
@@ -496,10 +496,9 @@ class WebSearchRouter:
             hints.append(f"Focus on recent information from the {tl_map[timelimit]}.")
 
         prompt = (
-            f"Use Google Search to research this query thoroughly: {query}\n"
+            f"Use Google Search for: {query}\n"
             + (" ".join(hints) + "\n" if hints else "")
-            + f"Return up to {max_results} concrete findings with specific titles, organizations/sources, "
-            "key details (locations, requirements, dates, or deadlines when relevant), and verified links."
+            + f"Return up to {max_results} concise findings with title, source/org, key details (dates/deadlines/location), and direct URL."
         )
 
         client = self._get_gemini_client()

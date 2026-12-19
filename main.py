@@ -19,12 +19,16 @@ if sys.platform == "win32":
             except OSError:
                 pass
     os.environ.setdefault("QT_LOGGING_RULES", "qt.gui.icc.warning=false")
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("UniMate.Desktop.App")
+    except (AttributeError, OSError):
+        pass
 
 from PySide6.QtCore import QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from core.runtime import create_runtime  # noqa: E402
-from ui.companion_window import APP_NAME, MascotWindow  # noqa: E402
+from ui.companion_window import APP_NAME, MascotWindow, make_tray_icon  # noqa: E402
 
 
 def main() -> int:
@@ -37,6 +41,7 @@ def main() -> int:
 
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app.setWindowIcon(make_tray_icon())
     app.setQuitOnLastWindowClosed(False)
     app.aboutToQuit.connect(runtime.shutdown)
 
